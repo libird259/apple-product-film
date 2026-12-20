@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from fractions import Fraction
 from unittest import mock
 import json
 import os
@@ -614,6 +615,138 @@ class NativeCaptureWindowAuditTests(unittest.TestCase):
              mock.patch.object(subprocess, "run", side_effect=AssertionError("Should hit cache")):
             m_hit = film_mod.import_native_capture(compiled, out, shot)
         self.assertEqual(m_hit["sequence_sha256"], m["sequence_sha256"])
+
+    def _decode_frame_ids(self, seq_dir: Path) -> list[int]:
+        ids = []
+        for fp in sorted(seq_dir.glob("frame_*.png")):
+            with Image.open(fp) as im:
+                arr = np.asarray(im.convert("RGB"))
+            val = 0
+            for bit in range(9):
+                x0 = 4 + bit * 17
+                if arr[25:45, x0 + 2:x0 + 10].mean() > 128:
+                    val |= (1 << bit)
+            ids.append(val)
+        return ids
+
+    def test_ceil_ticks_exact_half_open_boundaries(self) -> None:
+        self.assertEqual(film_mod._ceil_ticks(Fraction(3000, 1)), 3000)
+        self.assertEqual(film_mod._ceil_ticks(Fraction("3000.45")), 3001)
+        self.assertEqual(film_mod._ceil_ticks(Fraction("3000.0000000001")), 3000)
+        self.assertEqual(film_mod._ceil_ticks(Fraction(184, 60) * 60000), 184000)
+        self.assertEqual(film_mod._ceil_ticks(Fraction(182, 60) * 1000), 3034)
+        self.assertEqual(film_mod._ceil_ticks(Fraction("-1500.4")), -1500)
+        self.assertEqual(film_mod._ceil_ticks(Fraction("-1500.0")), -1500)
+        self.assertEqual(film_mod._ceil_ticks(Fraction(0, 1)), 0)
+
+    def test_mkv_ms_timebase_boundaries_and_exact_frame_identities(self) -> None:
+        proj = self.tmp / "p_mkv_tb"
+        proj.mkdir(parents=True, exist_ok=True)
+        # Synthesize 300-frame 60fps MKV (time_base=1/1000):
+        # frames 0..180 have red bottom strip, frames 181..299 have blue bottom strip,
+        # and every frame encodes its 9-bit binary index n in the upper band.
+        raw_frames = np.zeros((300, 90, 160, 3), dtype=np.uint8)
+        for n in range(300):
+            if n <= 180:
+                raw_frames[n, 60:86, 10:150] = (240, 20, 20)
+            else:
+                raw_frames[n, 60:86, 10:150] = (20, 20, 240)
+            for bit in range(9):
+                if (n >> bit) & 1:
+                    x0 = 4 + bit * 17
+                    raw_frames[n, 20:50, x0:x0 + 12, :] = 250
+        src = proj / "mark.mkv"
+        subprocess.run([
+            self.ff, "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "160x90", "-r", "60", "-i", "-",
+            "-c:v", "libx264", "-crf", "10", "-bf", "0", "-g", "600", "-sc_threshold", "0",
+            str(src),
+        ], input=raw_frames.tobytes(), check=True)
+
+        def _bottom_colors(seq_dir: Path) -> str:
+            out = []
+            for fp in sorted(seq_dir.glob("frame_*.png")):
+                with Image.open(fp) as im:
+                    r, _g, b = im.convert("RGB").getpixel((80, 73))
+                    out.append("R" if r > 180 and b < 80 else ("B" if b > 180 and r < 80 else "?"))
+            return "".join(out)
+
+        cases = [
+            ("left", 3.00045, list(range(181, 211)), "B" * 30, [3001, 3501]),
+            ("aligned", 182 / 60, list(range(183, 213)), "B" * 30, [3034, 3534]),
+            ("control", 3.005, list(range(181, 211)), "B" * 30, [3005, 3505]),
+            ("exact_3", 3.0, list(range(180, 210)), "R" + "B" * 29, [3000, 3500]),
+        ]
+        for label, ss, exp_ids, exp_colors, exp_pts_range in cases:
+            with self.subTest(label=label):
+                fp = _write_native_project(proj, {
+                    "id": "mark", "kind": "native_capture", "source_video": src.name,
+                    "source_start_sec": ss, "duration_frames": 30,
+                })
+                out = self.tmp / f"out_tb_{label}"
+                p = plan_mod.compile_plan(fp, out)
+                m = film_mod.import_native_capture(p, out, p["shots"][0])
+                audit = m["source_audit"]
+                self.assertEqual(audit["audit_revision"], 3)
+                self.assertEqual(audit["audited_pts_range"], exp_pts_range)
+                self.assertEqual(audit["probed_sample_count"], 30)
+                seq_dir = out / "ui_captures" / "mark"
+                self.assertEqual(self._decode_frame_ids(seq_dir), exp_ids)
+                self.assertEqual(_bottom_colors(seq_dir), exp_colors)
+
+        # Non-zero start_time=2.0s MKV copy: exact identity on left & aligned
+        nz_src = proj / "mark_nz.mkv"
+        subprocess.run([self.ff, "-y", "-v", "error", "-i", str(src), "-c:v", "copy", "-output_ts_offset", "2.0", str(nz_src)], check=True)
+        for label, ss, exp_ids, exp_pts_range in [
+            ("nz_left", 3.00045, list(range(181, 211)), [5001, 5501]),
+            ("nz_aligned", 182 / 60, list(range(183, 213)), [5034, 5534]),
+        ]:
+            with self.subTest(label=label):
+                fp = _write_native_project(proj, {
+                    "id": "mark", "kind": "native_capture", "source_video": nz_src.name,
+                    "source_start_sec": ss, "duration_frames": 30,
+                })
+                out = self.tmp / f"out_tb_{label}"
+                p = plan_mod.compile_plan(fp, out)
+                m = film_mod.import_native_capture(p, out, p["shots"][0])
+                self.assertEqual(m["source_audit"]["audited_pts_range"], exp_pts_range)
+                self.assertEqual(self._decode_frame_ids(out / "ui_captures" / "mark"), exp_ids)
+
+        # rev2 stale cache invalidation in same output dir for `left`
+        fp_left = _write_native_project(proj, {
+            "id": "mark", "kind": "native_capture", "source_video": src.name,
+            "source_start_sec": 3.00045, "duration_frames": 30,
+        })
+        out_mig = self.tmp / "out_tb_rev2_mig"
+        p_left = plan_mod.compile_plan(fp_left, out_mig)
+        shot_left = p_left["shots"][0]
+        seq_mig = out_mig / shot_left["plate_rel_dir"]
+        seq_mig.mkdir(parents=True, exist_ok=True)
+        for i in range(1, 31):
+            Image.new("RGB", (160, 90), (240, 20, 20) if i == 1 else (20, 20, 240)).save(seq_mig / f"frame_{i:04d}.png")
+        rev2_manifest = {
+            "shot_id": "mark", "shot_kind": "native_capture",
+            "cache_key": shot_left["cache_key"], "width": 160, "height": 90, "fps": 60,
+            "frame_count": 30, "sequence_sha256": "stale_rev2_sha",
+            "source_audit": {
+                "kind": "native_capture", "audit_version": "3.6.1", "audit_revision": 2,
+                "selected_video_stream_index": 0, "selected_video_stream_spec": "0:v:0",
+                "audited_window_sec": [3.00045, 3.50045], "probed_sample_count": 30,
+                "probed_pts_first_sec": 3.017,
+            },
+        }
+        (seq_mig / "capture_manifest.json").write_text(json.dumps(rev2_manifest, indent=2), encoding="utf-8")
+
+        m_mig = film_mod.import_native_capture(p_left, out_mig, shot_left)
+        self.assertEqual(m_mig["source_audit"]["audit_revision"], 3)
+        self.assertEqual(m_mig["source_audit"]["audited_pts_range"], [3001, 3501])
+        self.assertEqual(self._decode_frame_ids(seq_mig), list(range(181, 211)))
+        self.assertEqual(_bottom_colors(seq_mig), "B" * 30)
+
+        with mock.patch.object(subprocess, "check_output", side_effect=AssertionError("Should hit cache")), \
+             mock.patch.object(subprocess, "run", side_effect=AssertionError("Should hit cache")):
+            m_hit = film_mod.import_native_capture(p_left, out_mig, shot_left)
+        self.assertEqual(m_hit["sequence_sha256"], m_mig["sequence_sha256"])
 
 
 if __name__ == "__main__":

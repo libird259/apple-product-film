@@ -28,6 +28,7 @@ Commands:
   export-jianying   Export editable multi-track Windows JianYing draft
 """
 from __future__ import annotations
+from fractions import Fraction
 from pathlib import Path
 import argparse
 import concurrent.futures
@@ -134,25 +135,61 @@ def _parse_optional_float(val) -> float | None:
     return num if math.isfinite(num) else None
 
 
-def _extract_frame_pts(frames: list[dict], time_base: tuple[int, int] | None) -> tuple[list[float], int]:
-    """Extract frame timestamps in seconds (preferring exact integer pts * time_base)."""
-    pts_vals: list[float] = []
+def _parse_exact_fraction(val) -> Fraction | None:
+    if val in (None, "", "N/A") or isinstance(val, bool):
+        return None
+    if isinstance(val, Fraction):
+        return val
+    if isinstance(val, int):
+        return Fraction(val, 1)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        return Fraction(str(val))
+    s = str(val).strip()
+    if "/" in s:
+        parts = s.split("/", 1)
+        try:
+            num, den = int(parts[0].strip()), int(parts[1].strip())
+        except (TypeError, ValueError):
+            return None
+        return Fraction(num, den) if den != 0 else None
+    try:
+        fval = float(s)
+        if not math.isfinite(fval):
+            return None
+        return Fraction(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _ceil_ticks(ticks: Fraction, snap_tol: Fraction = Fraction(1, 10**9)) -> int:
+    """Compute exact ceil(t / TB) for half-open [start, end) integer-PTS bounds, absorbing IEEE-754 ULP noise."""
+    n = math.floor(ticks)
+    return n if (ticks - n) <= snap_tol else (n + 1)
+
+
+def _extract_frame_pts(frames: list[dict], time_base: tuple[int, int] | None) -> tuple[list[tuple[int | None, Fraction]], int]:
+    """Extract (integer_pts_or_none, exact_seconds_fraction) pairs for each frame."""
+    entries: list[tuple[int | None, Fraction]] = []
     missing_count = 0
+    tb_frac = Fraction(time_base[0], time_base[1]) if time_base is not None else None
     for frame in frames:
         raw_pts = frame.get("pts")
-        if time_base is not None and raw_pts not in (None, "", "N/A") and not isinstance(raw_pts, bool):
+        if tb_frac is not None and raw_pts not in (None, "", "N/A") and not isinstance(raw_pts, bool):
             try:
-                pts_vals.append(int(raw_pts) * time_base[0] / time_base[1])
+                p_int = int(raw_pts)
+                entries.append((p_int, p_int * tb_frac))
                 continue
             except (TypeError, ValueError):
                 pass
         raw_t = frame.get("pts_time")
-        t_val = _parse_optional_float(raw_t)
-        if t_val is not None:
-            pts_vals.append(t_val)
+        t_frac = _parse_exact_fraction(raw_t)
+        if t_frac is not None:
+            entries.append((None, t_frac))
         else:
             missing_count += 1
-    return pts_vals, missing_count
+    return entries, missing_count
 
 
 def _validate_native_override_flags(shot: dict) -> dict[str, bool]:
@@ -231,7 +268,7 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             [
                 ffprobe, "-v", "error", "-count_frames",
                 "-show_entries",
-                "stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,start_time,duration,time_base,sample_rate,channels:format=duration,start_time",
+                "stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,start_pts,start_time,duration,time_base,sample_rate,channels:format=duration,start_time",
                 "-of", "json", str(src_vid),
             ],
             text=True, encoding="utf-8",
@@ -250,17 +287,38 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
         exp_src_fps = float(shot.get("expected_source_fps", fps))
         is_cfr = abs(r_fps - avg_fps) < 0.25
         v_tb = _parse_rational_pair(v.get("time_base"))
+        tb_frac = Fraction(v_tb[0], v_tb[1]) if v_tb is not None else None
+        tb_sec = float(tb_frac) if tb_frac is not None else 0.0
+
+        v_start_pts = v.get("start_pts")
+        if tb_frac is not None and v_start_pts not in (None, "", "N/A") and not isinstance(v_start_pts, bool):
+            try:
+                origin_frac = int(v_start_pts) * tb_frac
+            except (TypeError, ValueError):
+                origin_frac = _parse_exact_fraction(v.get("start_time")) or _parse_exact_fraction((info.get("format") or {}).get("start_time")) or Fraction(0, 1)
+        else:
+            origin_frac = _parse_exact_fraction(v.get("start_time"))
+            if origin_frac is None:
+                origin_frac = _parse_exact_fraction((info.get("format") or {}).get("start_time"))
+            if origin_frac is None:
+                origin_frac = Fraction(0, 1)
+
         v_start_time = _parse_optional_float(v.get("start_time"))
         fmt_start_time = _parse_optional_float((info.get("format") or {}).get("start_time"))
-        time_origin_sec = v_start_time if v_start_time is not None else (fmt_start_time if fmt_start_time is not None else 0.0)
+        time_origin_sec = float(origin_frac)
 
-        ss = float(shot.get("source_start_sec", 0.0))
-        req_dur_sec = dur / float(fps)
-        win_start = time_origin_sec + ss
-        win_end = win_start + req_dur_sec
+        ss_frac = _parse_exact_fraction(shot.get("source_start_sec", 0.0))
+        if ss_frac is None:
+            ss_frac = Fraction(0, 1)
+        req_dur_frac = Fraction(dur, fps)
+        win_start_frac = origin_frac + ss_frac
+        win_end_frac = win_start_frac + req_dur_frac
+        ss = float(ss_frac)
+        req_dur_sec = float(req_dur_frac)
+        win_start = float(win_start_frac)
+        win_end = float(win_end_frac)
         nom_fps_for_cov = avg_fps if avg_fps > 0 else exp_src_fps
         nom_period_sec = 1.0 / max(nom_fps_for_cov, 1.0)
-        eps = 1e-6
 
         av_start_delta_ms = None
         av_dur_delta_ms = None
@@ -274,7 +332,7 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             a_du = a_du if a_du is not None else v_du
             av_dur_delta_ms = round((a_du - v_du) * 1000.0, 2)
 
-        def _probe_frames(read_interval: str | None) -> tuple[list[float], int]:
+        def _probe_frames(read_interval: str | None) -> tuple[list[tuple[int | None, Fraction]], int]:
             cmd = [
                 ffprobe, "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "frame=pts,pts_time", "-of", "json",
@@ -288,22 +346,22 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
 
         probe_start = max(time_origin_sec, win_start - 0.1)
         probe_end = win_end + max(0.25, 4.0 * nom_period_sec)
-        probed_pts, missing_pts_count = _probe_frames(f"{probe_start:.6f}%{probe_end:.6f}")
+        probed_entries, missing_pts_count = _probe_frames(f"{probe_start:.6f}%{probe_end:.6f}")
 
         start_cov_tol = max(nom_period_sec * 1.5, 0.05)
         end_cov_tol = max(nom_period_sec * 2.0, 0.05)
         ranged_covered = (
-            bool(probed_pts)
-            and probed_pts[0] <= win_start + start_cov_tol
-            and probed_pts[-1] >= win_end - end_cov_tol
+            bool(probed_entries)
+            and float(probed_entries[0][1]) <= win_start + start_cov_tol
+            and float(probed_entries[-1][1]) >= win_end - end_cov_tol
         )
         probe_mode = "ranged"
-        if not ranged_covered and probed_pts and missing_pts_count == 0:
+        if not ranged_covered and probed_entries and missing_pts_count == 0:
             # Some containers/GOP structures seek imperfectly with -read_intervals; retry once with full scan.
-            probed_pts, missing_pts_count = _probe_frames(None)
+            probed_entries, missing_pts_count = _probe_frames(None)
             probe_mode = "full_scan_fallback"
 
-        if not probed_pts:
+        if not probed_entries:
             if missing_pts_count > 0:
                 raise ValueError(
                     f"native_capture '{shot['id']}' missing video PTS timestamps "
@@ -319,16 +377,31 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
                 f"while auditing window [{win_start:.6f}, {win_end:.6f})."
             )
 
-        win_pts = [t for t in probed_pts if (win_start - eps) <= t < (win_end - eps)]
-        prev_pts = max((t for t in probed_pts if t < win_start - eps), default=None)
-        if not win_pts or (dur >= 2 and req_dur_sec >= nom_period_sec * 1.5 and len(win_pts) < 2):
+        use_int_pts_trim = tb_frac is not None and all(e[0] is not None for e in probed_entries)
+        if use_int_pts_trim:
+            start_pts = _ceil_ticks(win_start_frac / tb_frac)
+            end_pts = _ceil_ticks(win_end_frac / tb_frac)
+            win_entries = [e for e in probed_entries if start_pts <= e[0] < end_pts]
+            prev_entry = max((e for e in probed_entries if e[0] < start_pts), key=lambda e: e[0], default=None)
+        else:
+            start_pts = None
+            end_pts = None
+            tol_frac = Fraction(1, 10**9)
+            win_entries = [e for e in probed_entries if (win_start_frac - tol_frac) <= e[1] < (win_end_frac - tol_frac)]
+            prev_entry = max((e for e in probed_entries if e[1] < (win_start_frac - tol_frac)), key=lambda e: e[1], default=None)
+
+        if not win_entries or (dur >= 2 and req_dur_sec >= nom_period_sec * 1.5 and len(win_entries) < 2):
             raise ValueError(
                 f"native_capture '{shot['id']}' insufficient PTS coverage for requested window "
                 f"[{ss:.6f}, {ss + req_dur_sec:.6f}) (audited=[{win_start:.6f}, {win_end:.6f}), "
-                f"probed_range=[{probed_pts[0]:.6f}, {probed_pts[-1]:.6f}], window_samples={len(win_pts)})."
+                f"probed_range=[{float(probed_entries[0][1]):.6f}, {float(probed_entries[-1][1]):.6f}], "
+                f"window_samples={len(win_entries)})."
             )
-        left_gap_sec = win_pts[0] - win_start
-        right_gap_sec = win_end - win_pts[-1]
+        win_pts = [float(e[1]) for e in win_entries]
+        prev_pts_frac = prev_entry[1] if prev_entry is not None else None
+        prev_pts = float(prev_pts_frac) if prev_pts_frac is not None else None
+        left_gap_sec = float(win_entries[0][1] - win_start_frac)
+        right_gap_sec = float(win_end_frac - win_entries[-1][1])
         if win_pts[0] > win_start + start_cov_tol or win_pts[-1] < win_end - end_cov_tol:
             raise ValueError(
                 f"native_capture '{shot['id']}' PTS timestamps do not cover requested window "
@@ -336,10 +409,10 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
                 f"window_pts_range=[{win_pts[0]:.6f}, {win_pts[-1]:.6f}], samples={len(win_pts)})."
             )
 
-        pts_diffs = [(win_pts[i] - win_pts[i - 1]) * 1000.0 for i in range(1, len(win_pts))]
+        pts_diffs = [float(win_entries[i][1] - win_entries[i - 1][1]) * 1000.0 for i in range(1, len(win_entries))]
         boundary_checked_diffs = list(pts_diffs)
-        if left_gap_sec > eps and prev_pts is not None:
-            boundary_checked_diffs.insert(0, (win_pts[0] - prev_pts) * 1000.0)
+        if left_gap_sec > 1e-9 and prev_pts_frac is not None:
+            boundary_checked_diffs.insert(0, float(win_entries[0][1] - prev_pts_frac) * 1000.0)
         monotonic_pts = all(d > 0.0 for d in boundary_checked_diffs)
         nom_period_ms = 1000.0 / max(r_fps if (is_cfr and r_fps > 0) else avg_fps, 1.0)
         max_pts_jitter_ms = round(max((abs(d - nom_period_ms) for d in boundary_checked_diffs), default=0.0), 3)
@@ -360,6 +433,7 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             "time_origin_sec": round(time_origin_sec, 6),
             "requested_window_sec": [round(ss, 6), round(ss + req_dur_sec, 6)],
             "audited_window_sec": [round(win_start, 6), round(win_end, 6)],
+            "audited_pts_range": [start_pts, end_pts] if use_int_pts_trim else None,
             "probed_pts_first_sec": round(win_pts[0], 6),
             "probed_pts_last_sec": round(win_pts[-1], 6),
             "probed_sample_count": len(win_pts),
@@ -379,8 +453,8 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
                 f"in window [{win_start:.6f}, {win_end:.6f}) (samples={len(win_pts)})!"
             )
         if not overrides["allow_vfr"] and (
-            left_gap_sec >= nom_period_sec - 1e-4
-            or (prev_pts is None and left_gap_sec > nom_period_sec * 0.5 + 0.008)
+            (prev_pts_frac is None and left_gap_sec > tb_sec + 0.008 + 1e-6)
+            or left_gap_sec > nom_period_sec + tb_sec + 0.008 + 1e-6
         ):
             raise ValueError(
                 f"native_capture '{shot['id']}' failed left-boundary PTS coverage check "
@@ -389,7 +463,7 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
                 f"first_window_pts={win_pts[0]:.6f}, prev_pts={prev_pts}, "
                 f"max_pts_jitter_ms={max_pts_jitter_ms}ms)."
             )
-        if not overrides["allow_vfr"] and right_gap_sec > nom_period_sec + 0.008 + 1e-4:
+        if not overrides["allow_vfr"] and right_gap_sec > nom_period_sec + tb_sec + 0.008 + 1e-6:
             raise ValueError(
                 f"native_capture '{shot['id']}' failed right-boundary PTS coverage check "
                 f"in window [{ss:.3f}, {ss + req_dur_sec:.3f}) (audited=[{win_start:.3f}, {win_end:.3f}), "
@@ -429,8 +503,16 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
         else:
             extract_ss = ss
         fast_seek = max(0.0, extract_ss - 0.5)
-        trim_start = max(0.0, win_start - eps) if win_start >= 0.0 else (win_start - eps)
-        trim_end = win_end - eps
+        if use_int_pts_trim:
+            trim_clause = f"trim=start_pts={start_pts}:end_pts={end_pts}"
+        else:
+            trim_start = max(0.0, win_start) if win_start >= 0.0 else win_start
+            trim_clause = f"trim=start={trim_start:.6f}:end={win_end:.6f}"
+        trimmed_span_sec = float(win_entries[-1][1] - win_entries[0][1]) + nom_period_sec
+        if overrides["allow_vfr"] and trimmed_span_sec < req_dur_sec - 1e-4:
+            setpts_clause = f"setpts=PTS-({win_start:.9f})/TB"
+        else:
+            setpts_clause = "setpts=PTS-STARTPTS"
         extract_cmd = [ffmpeg, "-y", "-v", "error", "-copyts"]
         if fast_seek > 0.0:
             extract_cmd.extend(["-ss", f"{fast_seek:.6f}"])
@@ -438,8 +520,8 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             "-i", str(src_vid),
             "-map", selected_v_spec,
             "-vf", (
-                f"trim=start={trim_start:.6f}:end={trim_end:.6f},"
-                f"setpts=PTS-({win_start:.6f})/TB,"
+                f"{trim_clause},"
+                f"{setpts_clause},"
                 f"fps=fps={fps}:start_time=0:eof_action=round,"
                 f"scale={w}:{h}:flags=lanczos,format=rgb24"
             ),
