@@ -156,17 +156,23 @@ def _discover_and_validate_sequence(
 
     matched.sort(key=lambda pair: pair[0])
     indices = [idx for idx, _ in matched]
-    idx_set = set(indices)
-    max_idx = indices[-1]
-    missing = [i for i in range(1, max_idx + 1) if i not in idx_set]
-    if missing:
-        first_miss = missing[0]
-        later = [i for i in indices if i > first_miss]
+    invalid_low = [i for i in indices if i < 1]
+    if invalid_low:
         raise ValueError(
-            f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) has missing frame(s): {missing} "
-            f"(actual present indices: {indices}; subsequent indices after first gap: {later}). "
+            f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) contains invalid frame index < 1: "
+            f"{invalid_low[:5]} (first_index={indices[0]}, last_index={indices[-1]}). "
             f"Sequences must be contiguous starting from frame 1."
         )
+    for expected_idx, actual_idx in enumerate(indices, start=1):
+        if actual_idx != expected_idx:
+            gap_end = actual_idx - 1
+            gap_desc = str(expected_idx) if expected_idx == gap_end else f"{expected_idx}..{gap_end}"
+            later_preview = [i for i in indices if i > gap_end][:5]
+            raise ValueError(
+                f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) has missing frame(s): [{gap_desc}] "
+                f"(first mismatch expected={expected_idx}, actual={actual_idx}; subsequent indices: {later_preview}). "
+                f"Sequences must be contiguous starting from frame 1."
+            )
 
     frames = [p for _, p in matched]
 
@@ -184,14 +190,21 @@ def _discover_and_validate_sequence(
     if exp_count is not None:
         if len(frames) != exp_count:
             if len(frames) < exp_count:
-                missing_tail = list(range(len(frames) + 1, exp_count + 1))
+                tail_start = len(frames) + 1
+                tail_desc = str(tail_start) if tail_start == exp_count else f"{tail_start}..{exp_count}"
                 raise ValueError(
-                    f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) is missing tail frame(s) {missing_tail}: "
+                    f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) is missing tail frame(s) [{tail_desc}]: "
                     f"found {len(frames)} frame(s) vs expected {exp_count} (source={exp_source})."
                 )
             raise ValueError(
                 f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) frame count mismatch: "
                 f"found {len(frames)} frame(s) vs expected {exp_count} (source={exp_source})."
+            )
+        if indices[0] != 1 or indices[-1] != exp_count:
+            raise ValueError(
+                f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) index range "
+                f"[{indices[0]}, {indices[-1]}] does not match expected 1-based range [1, {exp_count}] "
+                f"(source={exp_source})."
             )
         tail_verified = True
 

@@ -215,6 +215,61 @@ class PortalBridgeIntegrityTests(unittest.TestCase):
             )
         self.assertIn("ambiguous", str(ctx.exception).lower())
 
+    def test_zero_based_index_rejected_on_both_sides_and_preserves_old_output(self) -> None:
+        # Prepare a valid existing output to confirm failure never corrupts it
+        good_a = self.tmp / "good_a"
+        good_b = self.tmp / "good_b"
+        out = self.tmp / "out_zero_guard"
+        for i in (1, 2, 3):
+            _write_rgb(good_a / f"display_{i:04d}.png", (60 * i, 0, 0))
+            _write_rgb(good_b / f"frame_{i:04d}.png", (0, 0, 60 * i))
+        (good_a / "capture_manifest.json").write_text(json.dumps({"frame_count": 3}), encoding="utf-8")
+        m_ok = portal_bridge.build_portal_bridge(
+            good_a, good_b, out, direction="3d_to_software", handoff_frames=2, width=32, height=18,
+        )
+        self.assertEqual(m_ok["total_frames"], 4)
+        self.assertTrue(m_ok["sequence_validation"]["dir_a"]["tail_completeness_verified"])
+        orig_manifest = (out / "portal_manifest.json").read_text(encoding="utf-8")
+        orig_f1 = (out / "frame_0001.png").read_bytes()
+
+        for side_bad in ("dir_a", "dir_b"):
+            for with_manifest in (True, False):
+                with self.subTest(side_bad=side_bad, with_manifest=with_manifest):
+                    bad_dir = self.tmp / f"bad_zero_{side_bad}_{with_manifest}"
+                    pat = "display_%04d.png" if side_bad == "dir_a" else "frame_%04d.png"
+                    for i in (0, 1, 2):
+                        _write_rgb(bad_dir / (pat % i), (i * 50, 0, 0))
+                    if with_manifest:
+                        (bad_dir / "capture_manifest.json").write_text(json.dumps({"frame_count": 3}), encoding="utf-8")
+                    da = bad_dir if side_bad == "dir_a" else good_a
+                    db = bad_dir if side_bad == "dir_b" else good_b
+                    with self.assertRaises(ValueError) as ctx:
+                        portal_bridge.build_portal_bridge(
+                            da, db, out, direction="3d_to_software", handoff_frames=2, width=32, height=18,
+                        )
+                    msg = str(ctx.exception)
+                    self.assertIn(side_bad, msg)
+                    self.assertIn(str(bad_dir), msg)
+                    self.assertIn("0", msg)
+                    self.assertEqual((out / "portal_manifest.json").read_text(encoding="utf-8"), orig_manifest)
+                    self.assertEqual((out / "frame_0001.png").read_bytes(), orig_f1)
+
+    def test_large_sparse_gap_fails_fast_with_compact_range(self) -> None:
+        dir_a = self.tmp / "a_huge_gap"
+        dir_b = self.tmp / "b_huge_ok"
+        out = self.tmp / "out_huge_gap"
+        for i in (1, 2, 9999999):
+            _write_rgb(dir_a / f"display_{i:04d}.png", (100, 20, 20))
+        for i in (1, 2):
+            _write_rgb(dir_b / f"frame_{i:04d}.png", (20, 20, 200))
+        with self.assertRaises(ValueError) as ctx:
+            portal_bridge.build_portal_bridge(
+                dir_a, dir_b, out, direction="3d_to_software", handoff_frames=2, width=32, height=18,
+            )
+        msg = str(ctx.exception)
+        self.assertIn("dir_a", msg)
+        self.assertIn("3..9999998", msg)
+
     def test_two_digit_sequence_crossing_ten_not_ambiguous(self) -> None:
         dir_a = self.tmp / "a_cross10"
         dir_b = self.tmp / "b_cross10"
