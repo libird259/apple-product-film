@@ -290,9 +290,23 @@ def video_clips_cache_key(plan: dict, clean_plate: bool = False, out_dir: Path |
         sig = dict(cl)
         s0, s1 = cl["src_range"]
         if cl.get("source_kind") == "shot" and out_dir is not None:
+            shot_obj = shot_by_id.get(cl["source_id"], {})
             rsig = _collect_3d_plate_render_sig(plan, out_dir, cl["source_id"], s0, s1)
             if rsig is not None:
                 sig["plate_render_sig"] = rsig
+            if shot_obj.get("kind") == "native_capture" and shot_obj.get("plate_rel_dir"):
+                cap_mp = out_dir / shot_obj["plate_rel_dir"] / "capture_manifest.json"
+                if cap_mp.is_file():
+                    try:
+                        cm = json.loads(cap_mp.read_text(encoding="utf-8"))
+                        cm_aud = cm.get("source_audit") if isinstance(cm.get("source_audit"), dict) else {}
+                        sig["native_capture_manifest_sig"] = {
+                            "sequence_sha256": cm.get("sequence_sha256"),
+                            "audit_revision": cm_aud.get("audit_revision"),
+                            "selected_video_stream_index": cm_aud.get("selected_video_stream_index"),
+                        }
+                    except Exception:
+                        sig["native_capture_manifest_sig"] = {"error": True}
         elif cl.get("source_kind") == "overlay":
             ov = ov_by_id.get(cl["source_id"], {})
             plate_sid = ov.get("plate_shot_id")

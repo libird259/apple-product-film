@@ -191,6 +191,7 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
     w, h = int(plan["resolution"][0]), int(plan["resolution"][1])
     expected_sig = shot["cache_key"]
     audit_ver = plan_mod.NATIVE_CAPTURE_AUDIT_VERSION
+    audit_rev = plan_mod.NATIVE_CAPTURE_AUDIT_REVISION
     overrides = _validate_native_override_flags(shot)
 
     if manifest_path.exists():
@@ -200,6 +201,10 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
         if shot.get("source_video_rel"):
             audit_ok = (
                 old_audit.get("audit_version") == audit_ver
+                and old_audit.get("audit_revision") == audit_rev
+                and isinstance(old_audit.get("selected_video_stream_index"), int)
+                and not isinstance(old_audit.get("selected_video_stream_index"), bool)
+                and old_audit.get("selected_video_stream_spec") == "0:v:0"
                 and isinstance(old_audit.get("audited_window_sec"), list)
                 and len(old_audit.get("audited_window_sec")) == 2
                 and isinstance(old_audit.get("probed_sample_count"), int)
@@ -213,6 +218,7 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
     probe_summary: dict = {
         "kind": "native_capture",
         "audit_version": audit_ver,
+        "audit_revision": audit_rev,
         "exceptions_enabled": sorted(k for k, v in overrides.items() if v),
     }
     extract_cmd: list[str]
@@ -231,10 +237,13 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             text=True, encoding="utf-8",
         )
         info = json.loads(raw)
-        v = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), None)
+        video_streams = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
+        v = video_streams[0] if video_streams else None
         a = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), None)
         if not v:
             raise ValueError(f"native_capture '{shot['id']}' source video has no video stream: {src_vid}")
+        selected_v_index = int(v.get("index", 0))
+        selected_v_spec = "0:v:0"
 
         r_fps = _parse_ratio(v.get("r_frame_rate"))
         avg_fps = _parse_ratio(v.get("avg_frame_rate"))
@@ -311,12 +320,15 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             )
 
         win_pts = [t for t in probed_pts if (win_start - eps) <= t < (win_end - eps)]
-        if not win_pts or (dur >= 2 and len(win_pts) < 2):
+        prev_pts = max((t for t in probed_pts if t < win_start - eps), default=None)
+        if not win_pts or (dur >= 2 and req_dur_sec >= nom_period_sec * 1.5 and len(win_pts) < 2):
             raise ValueError(
                 f"native_capture '{shot['id']}' insufficient PTS coverage for requested window "
                 f"[{ss:.6f}, {ss + req_dur_sec:.6f}) (audited=[{win_start:.6f}, {win_end:.6f}), "
                 f"probed_range=[{probed_pts[0]:.6f}, {probed_pts[-1]:.6f}], window_samples={len(win_pts)})."
             )
+        left_gap_sec = win_pts[0] - win_start
+        right_gap_sec = win_end - win_pts[-1]
         if win_pts[0] > win_start + start_cov_tol or win_pts[-1] < win_end - end_cov_tol:
             raise ValueError(
                 f"native_capture '{shot['id']}' PTS timestamps do not cover requested window "
@@ -325,12 +337,20 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             )
 
         pts_diffs = [(win_pts[i] - win_pts[i - 1]) * 1000.0 for i in range(1, len(win_pts))]
-        monotonic_pts = all(d > 0.0 for d in pts_diffs)
+        boundary_checked_diffs = list(pts_diffs)
+        if left_gap_sec > eps and prev_pts is not None:
+            boundary_checked_diffs.insert(0, (win_pts[0] - prev_pts) * 1000.0)
+        monotonic_pts = all(d > 0.0 for d in boundary_checked_diffs)
         nom_period_ms = 1000.0 / max(r_fps if (is_cfr and r_fps > 0) else avg_fps, 1.0)
-        max_pts_jitter_ms = round(max((abs(d - nom_period_ms) for d in pts_diffs), default=0.0), 3)
+        max_pts_jitter_ms = round(max((abs(d - nom_period_ms) for d in boundary_checked_diffs), default=0.0), 3)
+        left_boundary_gap_ms = round(max(0.0, left_gap_sec) * 1000.0, 3)
+        right_boundary_gap_ms = round(max(0.0, right_gap_sec) * 1000.0, 3)
 
         probe_summary.update({
             "source_video": str(src_vid),
+            "video_stream_count": len(video_streams),
+            "selected_video_stream_index": selected_v_index,
+            "selected_video_stream_spec": selected_v_spec,
             "source_width": int(v.get("width", 0)),
             "source_height": int(v.get("height", 0)),
             "r_frame_rate": v.get("r_frame_rate"),
@@ -343,6 +363,8 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             "probed_pts_first_sec": round(win_pts[0], 6),
             "probed_pts_last_sec": round(win_pts[-1], 6),
             "probed_sample_count": len(win_pts),
+            "left_boundary_gap_ms": left_boundary_gap_ms,
+            "right_boundary_gap_ms": right_boundary_gap_ms,
             "probe_mode": probe_mode,
             "is_cfr": is_cfr,
             "monotonic_pts": monotonic_pts,
@@ -355,6 +377,24 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             raise ValueError(
                 f"native_capture '{shot['id']}' has non-monotonic video PTS timestamps "
                 f"in window [{win_start:.6f}, {win_end:.6f}) (samples={len(win_pts)})!"
+            )
+        if not overrides["allow_vfr"] and (
+            left_gap_sec >= nom_period_sec - 1e-4
+            or (prev_pts is None and left_gap_sec > nom_period_sec * 0.5 + 0.008)
+        ):
+            raise ValueError(
+                f"native_capture '{shot['id']}' failed left-boundary PTS coverage check "
+                f"in window [{ss:.3f}, {ss + req_dur_sec:.3f}) (audited=[{win_start:.3f}, {win_end:.3f}), "
+                f"samples={len(win_pts)}, left_boundary_gap_ms={left_boundary_gap_ms}ms, "
+                f"first_window_pts={win_pts[0]:.6f}, prev_pts={prev_pts}, "
+                f"max_pts_jitter_ms={max_pts_jitter_ms}ms)."
+            )
+        if not overrides["allow_vfr"] and right_gap_sec > nom_period_sec + 0.008 + 1e-4:
+            raise ValueError(
+                f"native_capture '{shot['id']}' failed right-boundary PTS coverage check "
+                f"in window [{ss:.3f}, {ss + req_dur_sec:.3f}) (audited=[{win_start:.3f}, {win_end:.3f}), "
+                f"samples={len(win_pts)}, right_boundary_gap_ms={right_boundary_gap_ms}ms, "
+                f"last_window_pts={win_pts[-1]:.6f}, max_pts_jitter_ms={max_pts_jitter_ms}ms)."
             )
         if not overrides["allow_vfr"] and (not is_cfr or max_pts_jitter_ms > 8.0):
             raise ValueError(
@@ -388,12 +428,23 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             extract_ss = max(0.0, win_start - fmt_start_time)
         else:
             extract_ss = ss
-        extract_cmd = [
-            ffmpeg, "-y", "-v", "error",
-            "-ss", f"{extract_ss:.6f}", "-i", str(src_vid),
-            "-vf", f"fps={fps},scale={w}:{h}:flags=lanczos,format=rgb24",
+        fast_seek = max(0.0, extract_ss - 0.5)
+        trim_start = max(0.0, win_start - eps) if win_start >= 0.0 else (win_start - eps)
+        trim_end = win_end - eps
+        extract_cmd = [ffmpeg, "-y", "-v", "error", "-copyts"]
+        if fast_seek > 0.0:
+            extract_cmd.extend(["-ss", f"{fast_seek:.6f}"])
+        extract_cmd.extend([
+            "-i", str(src_vid),
+            "-map", selected_v_spec,
+            "-vf", (
+                f"trim=start={trim_start:.6f}:end={trim_end:.6f},"
+                f"setpts=PTS-({win_start:.6f})/TB,"
+                f"fps=fps={fps}:start_time=0:eof_action=round,"
+                f"scale={w}:{h}:flags=lanczos,format=rgb24"
+            ),
             "-frames:v", str(dur),
-        ]
+        ])
     else:
         src_dir = (project_root / shot["source_sequence_rel"]).resolve()
         pat = shot.get("source_pattern", "frame_%04d.png")

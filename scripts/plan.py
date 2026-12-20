@@ -34,6 +34,7 @@ ALLOWED_MOTION_CADENCES = ("continuous_60hz", "periodic_1hz")
 SUPPORTED_TRANSITION_KINDS = ("dissolve", "fade", "fade_black", "fade_white")
 ALLOWED_NATIVE_CAPTURE_OVERRIDES = ("allow_vfr", "allow_fps_resample", "allow_av_drift")
 NATIVE_CAPTURE_AUDIT_VERSION = "3.6.1"
+NATIVE_CAPTURE_AUDIT_REVISION = 2
 GENERATOR_VERSION = json.loads((SCRIPT_DIR.parent / "package.json").read_text(encoding="utf-8"))["version"]
 
 
@@ -995,6 +996,7 @@ def compile_plan(film_path: Path, out_dir: Path) -> dict:
             cache_inputs = {
                 "shot": shot,
                 "native_capture_audit_version": NATIVE_CAPTURE_AUDIT_VERSION,
+                "native_capture_audit_revision": NATIVE_CAPTURE_AUDIT_REVISION,
                 "source_video_sha256": src_video_sha,
                 "source_sequence_rel": src_seq_rel,
                 "source_sequence_sha256": src_seq_sha,

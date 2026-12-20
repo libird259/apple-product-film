@@ -19,8 +19,10 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import detect_toolchain  # noqa: E402
+import assemble_edit  # noqa: E402
 import film as film_mod  # noqa: E402
 import plan as plan_mod  # noqa: E402
+from PIL import Image  # noqa: E402
 
 
 def _ffmpeg_and_ffprobe() -> tuple[str, str]:
@@ -403,6 +405,215 @@ class NativeCaptureWindowAuditTests(unittest.TestCase):
         self.assertEqual((seq_dir / "frame_0001.png").read_bytes(), frame1_bytes)
         preserved = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(preserved["sequence_sha256"], m2["sequence_sha256"])
+
+    def _frame_colors(self, seq_dir: Path) -> str:
+        out = []
+        for f in sorted(seq_dir.glob("frame_*.png")):
+            with Image.open(f) as im:
+                r, _g, b = im.convert("RGB").getpixel((80, 45))
+                out.append("R" if r > 220 and b < 30 else ("B" if b > 220 and r < 30 else "?"))
+        return "".join(out)
+
+    def _make_red_blue_video(
+        self,
+        dst: Path,
+        *,
+        fps: int = 60,
+        red_sec: float = 3.5,
+        blue_sec: float = 1.5,
+        shift_frame: int | None = None,
+        shift_ticks: int = -600,
+    ) -> Path:
+        vf_chain = "[0:v][1:v]concat=n=2:v=1:a=0"
+        if shift_frame is not None:
+            vf_chain += f",settb=1/60000,setpts=PTS+({shift_ticks})*eq(N\\,{shift_frame})"
+        elif fps == 60:
+            vf_chain += ",settb=1/60000"
+        vf_chain += "[v]"
+        cmd = [
+            self.ff, "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"color=c=red:s=160x90:r={fps}:d={red_sec}",
+            "-f", "lavfi", "-i", f"color=c=blue:s=160x90:r={fps}:d={blue_sec}",
+            "-filter_complex", vf_chain,
+            "-map", "[v]", "-c:v", "libx264", "-bf", "0", "-g", "600", "-sc_threshold", "0",
+        ]
+        if fps == 60:
+            cmd.extend(["-enc_time_base", "1:60000", "-fps_mode", "passthrough"])
+        cmd.append(str(dst))
+        subprocess.run(cmd, check=True)
+        return dst
+
+    def test_boundary_shift_strict_rejects_and_allow_vfr_never_bleeds_past_window_end(self) -> None:
+        proj = self.tmp / "p_bnd_bleed"
+        proj.mkdir(parents=True, exist_ok=True)
+        norm = self._make_red_blue_video(proj / "norm.mp4", fps=60, red_sec=3.5, blue_sec=1.5)
+        bnd = self._make_red_blue_video(proj / "bnd.mp4", fps=60, red_sec=3.5, blue_sec=1.5, shift_frame=180, shift_ticks=-600)
+
+        # Clean control: [3.0, 3.5) -> 30 red frames, 30 probed samples, jitter ~0ms
+        fp_norm = _write_native_project(proj, {
+            "id": "t", "kind": "native_capture", "source_video": norm.name,
+            "source_start_sec": 3.0, "duration_frames": 30,
+        })
+        out_shared = self.tmp / "out_bnd_shared"
+        p_norm = plan_mod.compile_plan(fp_norm, out_shared)
+        m_norm = film_mod.import_native_capture(p_norm, out_shared, p_norm["shots"][0])
+        self.assertEqual(m_norm["source_audit"]["probed_sample_count"], 30)
+        self.assertLessEqual(m_norm["source_audit"]["max_pts_jitter_ms"], 0.01)
+        self.assertEqual(self._frame_colors(out_shared / "ui_captures" / "t"), "R" * 30)
+        good_manifest = (out_shared / "ui_captures" / "t" / "capture_manifest.json").read_text(encoding="utf-8")
+
+        # Strict boundary glitch: frame 180 shifted to 2.990s -> MUST reject & preserve prior valid output
+        fp_strict = _write_native_project(proj, {
+            "id": "t", "kind": "native_capture", "source_video": bnd.name,
+            "source_start_sec": 3.0, "duration_frames": 30,
+        })
+        p_strict = plan_mod.compile_plan(fp_strict, out_shared)
+        with self.assertRaises(ValueError) as ctx:
+            film_mod.import_native_capture(p_strict, out_shared, p_strict["shots"][0])
+        msg = str(ctx.exception)
+        self.assertIn("'t'", msg)
+        self.assertRegex(msg, r"(?i)(coverage|PTS|window|jitter)")
+        self.assertEqual((out_shared / "ui_captures" / "t" / "capture_manifest.json").read_text(encoding="utf-8"), good_manifest)
+        self.assertEqual(self._frame_colors(out_shared / "ui_captures" / "t"), "R" * 30)
+
+        # Even with allow_vfr=True, extraction MUST NOT pull frame 210 (blue at 3.500s) into [3.0, 3.5)!
+        fp_allow = _write_native_project(proj, {
+            "id": "t", "kind": "native_capture", "source_video": bnd.name,
+            "source_start_sec": 3.0, "duration_frames": 30, "allow_vfr": True,
+        })
+        out_allow = self.tmp / "out_bnd_allow"
+        p_allow = plan_mod.compile_plan(fp_allow, out_allow)
+        m_allow = film_mod.import_native_capture(p_allow, out_allow, p_allow["shots"][0])
+        self.assertIn("allow_vfr", m_allow["source_audit"]["exceptions_enabled"])
+        self.assertEqual(self._frame_colors(out_allow / "ui_captures" / "t"), "R" * 30)
+
+    def test_resample_different_source_fps_and_non_aligned_start_never_bleed_past_window(self) -> None:
+        proj = self.tmp / "p_resamp"
+        proj.mkdir(parents=True, exist_ok=True)
+        for src_fps in (30, 24):
+            with self.subTest(src_fps=src_fps):
+                src = self._make_red_blue_video(proj / f"src_{src_fps}.mp4", fps=src_fps, red_sec=3.5, blue_sec=1.5)
+                fp = _write_native_project(proj, {
+                    "id": "t", "kind": "native_capture", "source_video": src.name,
+                    "source_start_sec": 3.0, "duration_frames": 30,
+                    "expected_source_fps": 60, "allow_fps_resample": True,
+                })
+                out = self.tmp / f"out_resamp_{src_fps}"
+                p = plan_mod.compile_plan(fp, out)
+                film_mod.import_native_capture(p, out, p["shots"][0])
+                self.assertEqual(self._frame_colors(out / "ui_captures" / "t"), "R" * 30)
+
+        # Clean 60fps red [0, 3.505) + blue [3.505, 5.0) with non-aligned start 3.005s
+        src_na = self._make_red_blue_video(proj / "src_na.mp4", fps=60, red_sec=3.505, blue_sec=1.5)
+        for label, ss, exp_color in [
+            ("non_aligned", 3.005, "R" * 30),
+            ("adjacent_before", 2.5, "R" * 30),
+            ("adjacent_after", 3.505, "B" * 30),
+        ]:
+            with self.subTest(label=label):
+                fp = _write_native_project(proj, {
+                    "id": "t", "kind": "native_capture", "source_video": src_na.name,
+                    "source_start_sec": ss, "duration_frames": 30,
+                })
+                out = self.tmp / f"out_{label}"
+                p = plan_mod.compile_plan(fp, out)
+                film_mod.import_native_capture(p, out, p["shots"][0])
+                self.assertEqual(self._frame_colors(out / "ui_captures" / "t"), exp_color)
+
+        # Non-zero start_time=2.0s MKV red [2.0, 5.5) + blue [5.5, 7.0) at relative ss=3.0 ([5.0, 5.5))
+        norm60 = self._make_red_blue_video(proj / "norm60.mp4", fps=60, red_sec=3.5, blue_sec=1.5)
+        nz_mkv = proj / "nz_rb.mkv"
+        subprocess.run([self.ff, "-y", "-v", "error", "-i", str(norm60), "-c:v", "copy", "-output_ts_offset", "2.0", str(nz_mkv)], check=True)
+        fp_nz = _write_native_project(proj, {
+            "id": "t", "kind": "native_capture", "source_video": nz_mkv.name,
+            "source_start_sec": 3.0, "duration_frames": 30,
+        })
+        out_nz = self.tmp / "out_nz_rb"
+        p_nz = plan_mod.compile_plan(fp_nz, out_nz)
+        film_mod.import_native_capture(p_nz, out_nz, p_nz["shots"][0])
+        self.assertEqual(self._frame_colors(out_nz / "ui_captures" / "t"), "R" * 30)
+
+    def test_dual_video_stream_default_disposition_binds_same_stream_and_invalidates_old_cache(self) -> None:
+        proj = self.tmp / "p_dual"
+        proj.mkdir(parents=True, exist_ok=True)
+        red_src = proj / "red60.mp4"
+        blue_src = proj / "blue30.mp4"
+        dual_src = proj / "dual2.mp4"
+        subprocess.run([
+            self.ff, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=160x90:r=60:d=1",
+            "-c:v", "libx264", "-bf", "0", str(red_src),
+        ], check=True)
+        subprocess.run([
+            self.ff, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=30:d=1",
+            "-c:v", "libx264", "-bf", "0", str(blue_src),
+        ], check=True)
+        subprocess.run([
+            self.ff, "-y", "-v", "error", "-i", str(red_src), "-i", str(blue_src),
+            "-map", "0:v:0", "-map", "1:v:0", "-c", "copy",
+            "-disposition:v:0", "0", "-disposition:v:1", "default",
+            str(dual_src),
+        ], check=True)
+
+        doc = {
+            "schema_version": "3.1",
+            "project_id": "dual_test",
+            "track": "software",
+            "fps": 60,
+            "resolution": [160, 90],
+            "audio_sample_rate": 48000,
+            "shots": [{
+                "id": "t", "kind": "native_capture", "source_video": dual_src.name,
+                "source_start_sec": 0.0, "duration_frames": 30,
+            }],
+            "edit": {
+                "master_id": "dual_m",
+                "clips": [{"clip_id": "c0", "source_kind": "shot", "source_id": "t", "src_start_frame": 0, "src_end_frame": 30}],
+                "audio": {"mode": "passthrough", "source_path": "bed.wav"},
+            },
+        }
+        _make_silence_wav(proj / "bed.wav", 0.5)
+        fp = proj / "film.json"
+        fp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        out = self.tmp / "out_dual"
+        compiled = plan_mod.compile_plan(fp, out)
+        shot = compiled["shots"][0]
+
+        # Seed a stale pre-round-2 (rev1) cache containing 30 BLUE frames with matching cache_key
+        seq_dir = out / shot["plate_rel_dir"]
+        seq_dir.mkdir(parents=True, exist_ok=True)
+        for i in range(1, 31):
+            Image.new("RGB", (160, 90), (0, 0, 255)).save(seq_dir / f"frame_{i:04d}.png")
+        stale_manifest = {
+            "shot_id": "t", "shot_kind": "native_capture",
+            "cache_key": shot["cache_key"], "width": 160, "height": 90, "fps": 60,
+            "frame_count": 30, "sequence_sha256": "stale_blue_sha",
+            "source_audit": {
+                "kind": "native_capture", "audit_version": "3.6.1",
+                "audited_window_sec": [0.0, 0.5], "probed_sample_count": 30,
+                "actual_fps": 60.0,
+            },
+        }
+        (seq_dir / "capture_manifest.json").write_text(json.dumps(stale_manifest, indent=2), encoding="utf-8")
+        stale_edit_key = assemble_edit.video_clips_cache_key(compiled, clean_plate=False, out_dir=out)
+
+        # Re-run MUST invalidate stale blue cache and extract v:0 (RED, 60fps)
+        m = film_mod.import_native_capture(compiled, out, shot)
+        audit = m["source_audit"]
+        self.assertEqual(audit["audit_revision"], plan_mod.NATIVE_CAPTURE_AUDIT_REVISION)
+        self.assertEqual(audit["selected_video_stream_index"], 0)
+        self.assertEqual(audit["selected_video_stream_spec"], "0:v:0")
+        self.assertEqual(audit["video_stream_count"], 2)
+        self.assertEqual(audit["actual_fps"], 60.0)
+        self.assertEqual(self._frame_colors(seq_dir), "R" * 30)
+
+        fresh_edit_key = assemble_edit.video_clips_cache_key(compiled, clean_plate=False, out_dir=out)
+        self.assertNotEqual(stale_edit_key, fresh_edit_key)
+
+        # Repeat run MUST hit cache cleanly (zero subprocess calls)
+        with mock.patch.object(subprocess, "check_output", side_effect=AssertionError("Should hit cache")), \
+             mock.patch.object(subprocess, "run", side_effect=AssertionError("Should hit cache")):
+            m_hit = film_mod.import_native_capture(compiled, out, shot)
+        self.assertEqual(m_hit["sequence_sha256"], m["sequence_sha256"])
 
 
 if __name__ == "__main__":
