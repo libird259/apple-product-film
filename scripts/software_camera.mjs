@@ -54,6 +54,30 @@ export const PATH_TYPES = [
   'magnetic_follow',
 ];
 
+export const SCALE_MODES = ['exponential', 'linear'];
+
+/**
+ * Validate and resolve scale_mode with strict precedence:
+ *   explicit local (segment or departing waypoint) > explicit global (plan.scale_mode) > 'exponential'.
+ * Throws an Error naming the offending config path on any unknown or non-string explicit value.
+ */
+export function resolveScaleMode(localMode, planMode, localPath = 'scale_mode', planPath = 'plan.scale_mode') {
+  let resolvedPlan = 'exponential';
+  if (planMode !== undefined && planMode !== null) {
+    if (typeof planMode !== 'string' || !SCALE_MODES.includes(planMode)) {
+      throw new Error(`${planPath} has unsupported scale_mode ${JSON.stringify(planMode)} (allowed: ${SCALE_MODES.join(', ')})`);
+    }
+    resolvedPlan = planMode;
+  }
+  if (localMode !== undefined && localMode !== null) {
+    if (typeof localMode !== 'string' || !SCALE_MODES.includes(localMode)) {
+      throw new Error(`${localPath} has unsupported scale_mode ${JSON.stringify(localMode)} (allowed: ${SCALE_MODES.join(', ')})`);
+    }
+    return localMode;
+  }
+  return resolvedPlan;
+}
+
 export const clamp01 = (x) => Math.max(0, Math.min(1, x));
 export const lerp = (a, b, t) => a + (b - a) * t;
 
@@ -450,19 +474,22 @@ export function evaluateCameraAt(plan, t) {
   let segmentId = 'default';
   let readable = true;
 
-  const planScaleMode = plan.scale_mode === 'linear' ? 'linear' : 'exponential';
+  const planScaleMode = resolveScaleMode(undefined, plan.scale_mode, 'plan.scale_mode', 'plan.scale_mode');
   if (Array.isArray(plan.waypoints) && plan.waypoints.length >= 2) {
     const wps = plan.waypoints;
     if (t <= wps[0].t) {
+      resolveScaleMode(wps[0].scale_mode, plan.scale_mode, 'waypoints[0].scale_mode', 'plan.scale_mode');
       ({ cx = W / 2, cy = H / 2, scale = 1, tilt_x: tiltX = 0, tilt_y: tiltY = 0, focus_plane: focusPlane = 1.0, layer_explode: layerExplode = 0.0 } = wps[0]);
       mode = wps[0].mode || 'locked_closeup';
       segmentId = wps[0].id || 'wp_0';
       readable = wps[0].readable !== false;
     } else if (t >= wps[wps.length - 1].t) {
-      const last = wps[wps.length - 1];
+      const lastIdx = wps.length - 1;
+      const last = wps[lastIdx];
+      resolveScaleMode(last.scale_mode, plan.scale_mode, `waypoints[${lastIdx}].scale_mode`, 'plan.scale_mode');
       ({ cx = W / 2, cy = H / 2, scale = 1, tilt_x: tiltX = 0, tilt_y: tiltY = 0, focus_plane: focusPlane = 1.0, layer_explode: layerExplode = 0.0 } = last);
       mode = last.mode || 'locked_closeup';
-      segmentId = last.id || `wp_${wps.length - 1}`;
+      segmentId = last.id || `wp_${lastIdx}`;
       readable = last.readable !== false;
     } else {
       let i = 0;
@@ -475,7 +502,7 @@ export function evaluateCameraAt(plan, t) {
       const p3 = wps[Math.min(wps.length - 1, i + 2)];
       const u = clamp01((t - p1.t) / Math.max(1e-6, p2.t - p1.t));
       const s = evalSpeedCurve(p1.speed_profile || 'continuous_through', u, p1);
-      const segScaleMode = p1.scale_mode === 'linear' ? 'linear' : planScaleMode;
+      const segScaleMode = resolveScaleMode(p1.scale_mode, planScaleMode, `waypoints[${i}].scale_mode`, 'plan.scale_mode');
       const useSpline = (p1.path_type || 'catmull_rom') === 'catmull_rom' && !p1.brake && !p2.brake;
       if (useSpline) {
         cx = catmullRom1D(p0.cx, p1.cx, p2.cx, p3.cx, s);
@@ -507,15 +534,17 @@ export function evaluateCameraAt(plan, t) {
     }
   } else if (Array.isArray(plan.segments) && plan.segments.length > 0) {
     const segs = plan.segments;
-    let seg = segs[segs.length - 1];
-    for (const s of segs) {
-      if (t >= s.t_start && t <= s.t_end) { seg = s; break; }
-      if (t < s.t_start) { seg = s; break; }
+    let segIdx = segs.length - 1;
+    let seg = segs[segIdx];
+    for (let k = 0; k < segs.length; k++) {
+      const s = segs[k];
+      if (t >= s.t_start && t <= s.t_end) { seg = s; segIdx = k; break; }
+      if (t < s.t_start) { seg = s; segIdx = k; break; }
     }
     activeSeg = seg;
     const u = clamp01((t - seg.t_start) / Math.max(1e-6, seg.t_end - seg.t_start));
     const isHold = seg.mode === 'locked_closeup' || seg.speed_profile === 'hold';
-    const segScaleMode = seg.scale_mode === 'linear' ? 'linear' : planScaleMode;
+    const segScaleMode = resolveScaleMode(seg.scale_mode, planScaleMode, `segments[${segIdx}].scale_mode`, 'plan.scale_mode');
     const rawStagger = seg.stagger_ratio ?? plan.stagger_ratio;
     const staggerRatio = (rawStagger !== undefined && rawStagger !== null && Number.isFinite(Number(rawStagger)))
       ? Math.max(0, Math.min(0.25, Number(rawStagger)))
@@ -1242,14 +1271,49 @@ export function auditCameraPlan(plan, fps = 60, totalFrames = null) {
     });
   }
 
+  let hasScaleModeError = false;
+  try {
+    resolveScaleMode(undefined, plan.scale_mode, 'plan.scale_mode', 'plan.scale_mode');
+  } catch (err) {
+    hasScaleModeError = true;
+    issues.push(String(err.message || err));
+  }
+  if (isWaypointPlan) {
+    for (let i = 0; i < plan.waypoints.length; i++) {
+      const wp = plan.waypoints[i];
+      if (wp && wp.scale_mode !== undefined && wp.scale_mode !== null) {
+        try {
+          resolveScaleMode(wp.scale_mode, undefined, `waypoints[${i}].scale_mode`, 'plan.scale_mode');
+        } catch (err) {
+          hasScaleModeError = true;
+          issues.push(String(err.message || err));
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (s && s.scale_mode !== undefined && s.scale_mode !== null) {
+        try {
+          resolveScaleMode(s.scale_mode, undefined, `segments[${i}].scale_mode`, 'plan.scale_mode');
+        } catch (err) {
+          hasScaleModeError = true;
+          issues.push(String(err.message || err));
+        }
+      }
+    }
+  }
+
   const nFrames = totalFrames || Math.max(2, Math.round(maxT * fps));
   const speeds = [];
-  let prev = evaluateCameraAt(plan, 0);
-  for (let f = 1; f < nFrames; f++) {
-    const cur = evaluateCameraAt(plan, f / fps);
-    const v = Math.hypot((cur.cx - prev.cx) * fps, (cur.cy - prev.cy) * fps) + Math.abs(cur.scale - prev.scale) * fps * 420;
-    speeds.push({ f, t: Number((f / fps).toFixed(3)), v: Number(v.toFixed(1)), seg: cur.segmentId, mode: cur.mode });
-    prev = cur;
+  if (!hasScaleModeError) {
+    let prev = evaluateCameraAt(plan, 0);
+    for (let f = 1; f < nFrames; f++) {
+      const cur = evaluateCameraAt(plan, f / fps);
+      const v = Math.hypot((cur.cx - prev.cx) * fps, (cur.cy - prev.cy) * fps) + Math.abs(cur.scale - prev.scale) * fps * 420;
+      speeds.push({ f, t: Number((f / fps).toFixed(3)), v: Number(v.toFixed(1)), seg: cur.segmentId, mode: cur.mode });
+      prev = cur;
+    }
   }
 
   // Check junctions between consecutive non-hold moving units for unintentional full stops
