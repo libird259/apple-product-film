@@ -32,6 +32,8 @@ EXCLUDED_PREFIXES = (".chrome_", ".cdp_60fps_")
 EXCLUDED_FILE_NAMES = {"edit-plan.json", "render_metrics.json"}
 ALLOWED_MOTION_CADENCES = ("continuous_60hz", "periodic_1hz")
 SUPPORTED_TRANSITION_KINDS = ("dissolve", "fade", "fade_black", "fade_white")
+ALLOWED_NATIVE_CAPTURE_OVERRIDES = ("allow_vfr", "allow_fps_resample", "allow_av_drift")
+NATIVE_CAPTURE_AUDIT_VERSION = "3.6.1"
 
 
 def plate_ranges(edit: dict) -> dict[str, tuple[int, int]]:
@@ -953,6 +955,23 @@ def compile_plan(film_path: Path, out_dir: Path) -> dict:
             for field, value, minimum in (("source_start_sec", start_sec, 0), ("expected_source_fps", exp_src_fps, 1)):
                 if type(value) not in (int, float) or not math.isfinite(value) or value < minimum:
                     raise ValueError(f"native_capture '{sid}' {field} must be a finite number >= {minimum}")
+            unknown_allow = sorted(k for k in shot if k.startswith("allow_") and k not in ALLOWED_NATIVE_CAPTURE_OVERRIDES)
+            if unknown_allow:
+                raise ValueError(
+                    f"native_capture '{sid}' has unsupported override key(s): {', '.join(unknown_allow)} "
+                    f"(supported: {', '.join(ALLOWED_NATIVE_CAPTURE_OVERRIDES)})"
+                )
+            override_flags: dict[str, bool] = {}
+            for ov_key in ALLOWED_NATIVE_CAPTURE_OVERRIDES:
+                if ov_key in shot:
+                    ov_val = shot[ov_key]
+                    if not isinstance(ov_val, bool):
+                        raise ValueError(
+                            f"native_capture '{sid}' {ov_key} must be a boolean (got {ov_val!r})"
+                        )
+                    override_flags[ov_key] = ov_val
+                else:
+                    override_flags[ov_key] = False
             first_frame = 1 + math.floor(start_sec * exp_src_fps + 0.5)
             if shot.get("source_video"):
                 sv = (project_root / shot["source_video"]).resolve()
@@ -974,6 +993,7 @@ def compile_plan(film_path: Path, out_dir: Path) -> dict:
             seq_rel = f"ui_captures/{sid}"
             cache_inputs = {
                 "shot": shot,
+                "native_capture_audit_version": NATIVE_CAPTURE_AUDIT_VERSION,
                 "source_video_sha256": src_video_sha,
                 "source_sequence_rel": src_seq_rel,
                 "source_sequence_sha256": src_seq_sha,
@@ -1004,6 +1024,9 @@ def compile_plan(film_path: Path, out_dir: Path) -> dict:
                 "source_start_sec": float(start_sec),
                 "source_first_frame": first_frame if src_seq_rel else None,
                 "expected_source_fps": float(exp_src_fps),
+                "allow_vfr": override_flags["allow_vfr"],
+                "allow_fps_resample": override_flags["allow_fps_resample"],
+                "allow_av_drift": override_flags["allow_av_drift"],
                 "events": shot.get("events", []),
                 "ui_bindings": [],
                 "plate_rel_dir": seq_rel,

@@ -92,6 +92,9 @@
           "source_pattern": { "type": "string" },
           "source_start_sec": { "type": "number", "minimum": 0 },
           "expected_source_fps": { "type": "number", "minimum": 1 },
+          "allow_vfr": { "type": "boolean" },
+          "allow_fps_resample": { "type": "boolean" },
+          "allow_av_drift": { "type": "boolean" },
           "background_color": { "type": "string" }
         }
       }

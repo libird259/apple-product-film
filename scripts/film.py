@@ -109,6 +109,70 @@ def _parse_ratio(frac: str | None) -> float:
     return float(frac)
 
 
+def _parse_rational_pair(frac: str | None) -> tuple[int, int] | None:
+    if not frac or "/" not in str(frac):
+        return None
+    parts = str(frac).split("/", 1)
+    try:
+        num, den = int(parts[0]), int(parts[1])
+    except (TypeError, ValueError):
+        return None
+    if den <= 0:
+        return None
+    return (num, den)
+
+
+def _parse_optional_float(val) -> float | None:
+    if val in (None, "", "N/A"):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _extract_frame_pts(frames: list[dict], time_base: tuple[int, int] | None) -> tuple[list[float], int]:
+    """Extract frame timestamps in seconds (preferring exact integer pts * time_base)."""
+    pts_vals: list[float] = []
+    missing_count = 0
+    for frame in frames:
+        raw_pts = frame.get("pts")
+        if time_base is not None and raw_pts not in (None, "", "N/A") and not isinstance(raw_pts, bool):
+            try:
+                pts_vals.append(int(raw_pts) * time_base[0] / time_base[1])
+                continue
+            except (TypeError, ValueError):
+                pass
+        raw_t = frame.get("pts_time")
+        t_val = _parse_optional_float(raw_t)
+        if t_val is not None:
+            pts_vals.append(t_val)
+        else:
+            missing_count += 1
+    return pts_vals, missing_count
+
+
+def _validate_native_override_flags(shot: dict) -> dict[str, bool]:
+    allowed = plan_mod.ALLOWED_NATIVE_CAPTURE_OVERRIDES
+    unknown = sorted(k for k in shot if k.startswith("allow_") and k not in allowed)
+    if unknown:
+        raise ValueError(
+            f"native_capture '{shot['id']}' has unsupported override key(s): {', '.join(unknown)} "
+            f"(supported: {', '.join(allowed)})"
+        )
+    flags: dict[str, bool] = {}
+    for k in allowed:
+        if k in shot:
+            val = shot[k]
+            if not isinstance(val, bool):
+                raise ValueError(f"native_capture '{shot['id']}' {k} must be a boolean (got {val!r})")
+            flags[k] = val
+        else:
+            flags[k] = False
+    return flags
+
+
 def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
     """Import and audit a native app screen recording (MP4/MOV/MKV) or external frame sequence."""
     tc = detect_toolchain.collect_report(include_blender=False, track=plan.get("track", "software"))
@@ -124,26 +188,42 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
     fps = int(plan["fps"])
     w, h = int(plan["resolution"][0]), int(plan["resolution"][1])
     expected_sig = shot["cache_key"]
+    audit_ver = plan_mod.NATIVE_CAPTURE_AUDIT_VERSION
+    overrides = _validate_native_override_flags(shot)
 
     if manifest_path.exists():
         old = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if old.get("cache_key") == expected_sig and old.get("frame_count") == dur:
+        old_audit = old.get("source_audit") if isinstance(old.get("source_audit"), dict) else {}
+        audit_ok = True
+        if shot.get("source_video_rel"):
+            audit_ok = (
+                old_audit.get("audit_version") == audit_ver
+                and isinstance(old_audit.get("audited_window_sec"), list)
+                and len(old_audit.get("audited_window_sec")) == 2
+                and isinstance(old_audit.get("probed_sample_count"), int)
+                and old_audit.get("probed_sample_count", 0) >= 1
+            )
+        if old.get("cache_key") == expected_sig and old.get("frame_count") == dur and audit_ok:
             if all((seq_dir / f"frame_{i:04d}.png").exists() for i in range(1, dur + 1)):
                 print(f"[native_capture] Cache HIT ({expected_sig}): {shot['plate_rel_dir']} ({dur} frames)")
                 return old
 
-    if seq_dir.exists():
-        shutil.rmtree(seq_dir)
-    seq_dir.mkdir(parents=True, exist_ok=True)
+    probe_summary: dict = {
+        "kind": "native_capture",
+        "audit_version": audit_ver,
+        "exceptions_enabled": sorted(k for k, v in overrides.items() if v),
+    }
+    extract_cmd: list[str]
+    stage_parent = seq_dir.parent
+    stage_parent.mkdir(parents=True, exist_ok=True)
 
-    probe_summary: dict = {"kind": "native_capture"}
     if shot.get("source_video_rel"):
         src_vid = (project_root / shot["source_video_rel"]).resolve()
         raw = subprocess.check_output(
             [
                 ffprobe, "-v", "error", "-count_frames",
                 "-show_entries",
-                "stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,start_time,duration,sample_rate,channels:format=duration,start_time",
+                "stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,start_time,duration,time_base,sample_rate,channels:format=duration,start_time",
                 "-of", "json", str(src_vid),
             ],
             text=True, encoding="utf-8",
@@ -156,34 +236,96 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
 
         r_fps = _parse_ratio(v.get("r_frame_rate"))
         avg_fps = _parse_ratio(v.get("avg_frame_rate"))
+        exp_src_fps = float(shot.get("expected_source_fps", fps))
         is_cfr = abs(r_fps - avg_fps) < 0.25
+        v_tb = _parse_rational_pair(v.get("time_base"))
+        v_start_time = _parse_optional_float(v.get("start_time"))
+        fmt_start_time = _parse_optional_float((info.get("format") or {}).get("start_time"))
+        time_origin_sec = v_start_time if v_start_time is not None else (fmt_start_time if fmt_start_time is not None else 0.0)
+
+        ss = float(shot.get("source_start_sec", 0.0))
+        req_dur_sec = dur / float(fps)
+        win_start = time_origin_sec + ss
+        win_end = win_start + req_dur_sec
+        nom_fps_for_cov = avg_fps if avg_fps > 0 else exp_src_fps
+        nom_period_sec = 1.0 / max(nom_fps_for_cov, 1.0)
+        eps = 1e-6
+
         av_start_delta_ms = None
         av_dur_delta_ms = None
         if a:
-            v_st = float(v.get("start_time") or 0.0)
-            a_st = float(a.get("start_time") or 0.0)
+            v_st = v_start_time if v_start_time is not None else 0.0
+            a_st = _parse_optional_float(a.get("start_time"))
+            a_st = a_st if a_st is not None else 0.0
             av_start_delta_ms = round((a_st - v_st) * 1000.0, 2)
-            v_du = float(v.get("duration") or info.get("format", {}).get("duration") or 0.0)
-            a_du = float(a.get("duration") or v_du)
+            v_du = _parse_optional_float(v.get("duration")) or _parse_optional_float((info.get("format") or {}).get("duration")) or 0.0
+            a_du = _parse_optional_float(a.get("duration"))
+            a_du = a_du if a_du is not None else v_du
             av_dur_delta_ms = round((a_du - v_du) * 1000.0, 2)
 
-        # Sample packet timestamps to verify monotonic PTS and detect dropped/duplicated frames
-        pts_raw = subprocess.check_output(
-            [
+        def _probe_frames(read_interval: str | None) -> tuple[list[float], int]:
+            cmd = [
                 ffprobe, "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "frame=pts_time", "-of", "json",
-                "-read_intervals", f"{shot.get('source_start_sec', 0.0)}%+{dur / fps + 0.5:.3f}",
-                str(src_vid),
-            ],
-            text=True, encoding="utf-8",
+                "-show_entries", "frame=pts,pts_time", "-of", "json",
+            ]
+            if read_interval:
+                cmd.extend(["-read_intervals", read_interval])
+            cmd.append(str(src_vid))
+            pts_raw = subprocess.check_output(cmd, text=True, encoding="utf-8")
+            payload = json.loads(pts_raw)
+            return _extract_frame_pts(payload.get("frames") or [], v_tb)
+
+        probe_start = max(time_origin_sec, win_start - 0.1)
+        probe_end = win_end + max(0.25, 4.0 * nom_period_sec)
+        probed_pts, missing_pts_count = _probe_frames(f"{probe_start:.6f}%{probe_end:.6f}")
+
+        start_cov_tol = max(nom_period_sec * 1.5, 0.05)
+        end_cov_tol = max(nom_period_sec * 2.0, 0.05)
+        ranged_covered = (
+            bool(probed_pts)
+            and probed_pts[0] <= win_start + start_cov_tol
+            and probed_pts[-1] >= win_end - end_cov_tol
         )
-        pts_vals = [float(frame["pts_time"]) for frame in json.loads(pts_raw)["frames"]
-                    if frame.get("pts_time") not in (None, "N/A")]
-        if not pts_vals:
-            raise ValueError(f"native_capture '{shot['id']}' missing video PTS timestamps")
-        pts_diffs = [round((pts_vals[i] - pts_vals[i - 1]) * 1000.0, 3) for i in range(1, len(pts_vals))]
+        probe_mode = "ranged"
+        if not ranged_covered and probed_pts and missing_pts_count == 0:
+            # Some containers/GOP structures seek imperfectly with -read_intervals; retry once with full scan.
+            probed_pts, missing_pts_count = _probe_frames(None)
+            probe_mode = "full_scan_fallback"
+
+        if not probed_pts:
+            if missing_pts_count > 0:
+                raise ValueError(
+                    f"native_capture '{shot['id']}' missing video PTS timestamps "
+                    f"(window=[{ss:.6f}, {ss + req_dur_sec:.6f}), missing_frames={missing_pts_count})."
+                )
+            raise ValueError(
+                f"native_capture '{shot['id']}' missing video PTS timestamps "
+                f"(window=[{ss:.6f}, {ss + req_dur_sec:.6f}), no frame entries returned)."
+            )
+        if missing_pts_count > 0:
+            raise ValueError(
+                f"native_capture '{shot['id']}' has {missing_pts_count} frame(s) with missing PTS timestamps "
+                f"while auditing window [{win_start:.6f}, {win_end:.6f})."
+            )
+
+        win_pts = [t for t in probed_pts if (win_start - eps) <= t < (win_end - eps)]
+        if not win_pts or (dur >= 2 and len(win_pts) < 2):
+            raise ValueError(
+                f"native_capture '{shot['id']}' insufficient PTS coverage for requested window "
+                f"[{ss:.6f}, {ss + req_dur_sec:.6f}) (audited=[{win_start:.6f}, {win_end:.6f}), "
+                f"probed_range=[{probed_pts[0]:.6f}, {probed_pts[-1]:.6f}], window_samples={len(win_pts)})."
+            )
+        if win_pts[0] > win_start + start_cov_tol or win_pts[-1] < win_end - end_cov_tol:
+            raise ValueError(
+                f"native_capture '{shot['id']}' PTS timestamps do not cover requested window "
+                f"[{ss:.6f}, {ss + req_dur_sec:.6f}) (audited=[{win_start:.6f}, {win_end:.6f}), "
+                f"window_pts_range=[{win_pts[0]:.6f}, {win_pts[-1]:.6f}], samples={len(win_pts)})."
+            )
+
+        pts_diffs = [(win_pts[i] - win_pts[i - 1]) * 1000.0 for i in range(1, len(win_pts))]
         monotonic_pts = all(d > 0.0 for d in pts_diffs)
-        max_pts_jitter_ms = round(max((abs(d - (1000.0 / max(avg_fps, 1.0))) for d in pts_diffs), default=0.0), 3)
+        nom_period_ms = 1000.0 / max(r_fps if (is_cfr and r_fps > 0) else avg_fps, 1.0)
+        max_pts_jitter_ms = round(max((abs(d - nom_period_ms) for d in pts_diffs), default=0.0), 3)
 
         probe_summary.update({
             "source_video": str(src_vid),
@@ -192,6 +334,14 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             "r_frame_rate": v.get("r_frame_rate"),
             "avg_frame_rate": v.get("avg_frame_rate"),
             "actual_fps": round(avg_fps, 3),
+            "time_base": v.get("time_base"),
+            "time_origin_sec": round(time_origin_sec, 6),
+            "requested_window_sec": [round(ss, 6), round(ss + req_dur_sec, 6)],
+            "audited_window_sec": [round(win_start, 6), round(win_end, 6)],
+            "probed_pts_first_sec": round(win_pts[0], 6),
+            "probed_pts_last_sec": round(win_pts[-1], 6),
+            "probed_sample_count": len(win_pts),
+            "probe_mode": probe_mode,
             "is_cfr": is_cfr,
             "monotonic_pts": monotonic_pts,
             "max_pts_jitter_ms": max_pts_jitter_ms,
@@ -200,25 +350,29 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
             "av_duration_delta_ms": av_dur_delta_ms,
         })
         if not monotonic_pts:
-            raise ValueError(f"native_capture '{shot['id']}' has non-monotonic video PTS timestamps!")
-        if not shot.get("allow_vfr", False) and (not is_cfr or max_pts_jitter_ms > 8.0):
+            raise ValueError(
+                f"native_capture '{shot['id']}' has non-monotonic video PTS timestamps "
+                f"in window [{win_start:.6f}, {win_end:.6f}) (samples={len(win_pts)})!"
+            )
+        if not overrides["allow_vfr"] and (not is_cfr or max_pts_jitter_ms > 8.0):
             raise ValueError(
                 f"native_capture '{shot['id']}' failed CFR/PTS stability check "
-                f"(is_cfr={is_cfr}, r_frame_rate={v.get('r_frame_rate')}, avg_frame_rate={v.get('avg_frame_rate')}, "
-                f"max_pts_jitter_ms={max_pts_jitter_ms}ms > 8.0ms)."
+                f"in window [{ss:.3f}, {ss + req_dur_sec:.3f}) (audited=[{win_start:.3f}, {win_end:.3f}), "
+                f"samples={len(win_pts)}, is_cfr={is_cfr}, r_frame_rate={v.get('r_frame_rate')}, "
+                f"avg_frame_rate={v.get('avg_frame_rate')}, max_pts_jitter_ms={max_pts_jitter_ms}ms > 8.0ms)."
             )
         if is_cfr and 2.0 < max_pts_jitter_ms <= 8.0:
             print(
                 f"[capture][WARN] native_capture '{shot['id']}' has mild source PTS jitter "
-                f"({max_pts_jitter_ms}ms); normalizing onto strict {fps}fps frame clock via ffmpeg."
+                f"({max_pts_jitter_ms}ms) in [{win_start:.3f}, {win_end:.3f}); normalizing onto strict {fps}fps frame clock via ffmpeg."
             )
-        exp_src_fps = float(shot.get("expected_source_fps", fps))
-        if not shot.get("allow_fps_resample", False) and abs(avg_fps - exp_src_fps) > 1.0:
+        if not overrides["allow_fps_resample"] and abs(avg_fps - exp_src_fps) > 1.0:
             raise ValueError(
                 f"native_capture '{shot['id']}' source fps mismatch "
-                f"(actual_fps={round(avg_fps, 3)} vs expected={exp_src_fps})."
+                f"(actual_fps={round(avg_fps, 3)} vs expected={exp_src_fps}) "
+                f"for window [{ss:.3f}, {ss + req_dur_sec:.3f})."
             )
-        if not shot.get("allow_av_drift", False) and a:
+        if not overrides["allow_av_drift"] and a:
             if av_start_delta_ms is not None and abs(av_start_delta_ms) > 40.0:
                 raise ValueError(
                     f"native_capture '{shot['id']}' audio/video start offset {av_start_delta_ms}ms exceeds 40ms!"
@@ -228,52 +382,90 @@ def import_native_capture(plan: dict, out_dir: Path, shot: dict) -> dict:
                     f"native_capture '{shot['id']}' audio/video duration mismatch {av_dur_delta_ms}ms exceeds 100ms!"
                 )
 
-        ss = float(shot.get("source_start_sec", 0.0))
-        cmd = [
+        if fmt_start_time is not None and abs(time_origin_sec - fmt_start_time) > 1e-3:
+            extract_ss = max(0.0, win_start - fmt_start_time)
+        else:
+            extract_ss = ss
+        extract_cmd = [
             ffmpeg, "-y", "-v", "error",
-            "-ss", f"{ss:.6f}", "-i", str(src_vid),
+            "-ss", f"{extract_ss:.6f}", "-i", str(src_vid),
             "-vf", f"fps={fps},scale={w}:{h}:flags=lanczos,format=rgb24",
             "-frames:v", str(dur),
-            str(seq_dir / "frame_%04d.png"),
         ]
-        subprocess.run(cmd, check=True)
     else:
         src_dir = (project_root / shot["source_sequence_rel"]).resolve()
         pat = shot.get("source_pattern", "frame_%04d.png")
-        cmd = [
+        extract_cmd = [
             ffmpeg, "-y", "-v", "error",
             "-framerate", str(shot.get("expected_source_fps", fps)),
             "-start_number", str(shot.get("source_first_frame", 1)), "-start_number_range", "1",
             "-i", str(src_dir / pat),
             "-vf", f"fps={fps},scale={w}:{h}:flags=lanczos,format=rgb24",
             "-frames:v", str(dur),
-            str(seq_dir / "frame_%04d.png"),
         ]
-        subprocess.run(cmd, check=True)
-        probe_summary.update({"source_sequence_dir": str(src_dir), "source_pattern": pat,
-                              "source_first_frame": shot.get("source_first_frame", 1),
-                              "actual_fps": shot.get("expected_source_fps", fps), "is_cfr": True, "monotonic_pts": True})
+        probe_summary.update({
+            "source_sequence_dir": str(src_dir),
+            "source_pattern": pat,
+            "source_first_frame": shot.get("source_first_frame", 1),
+            "actual_fps": shot.get("expected_source_fps", fps),
+            "is_cfr": True,
+            "monotonic_pts": True,
+        })
 
-    actual_count = sum(1 for i in range(1, dur + 1) if (seq_dir / f"frame_{i:04d}.png").exists())
-    if actual_count != dur:
-        raise RuntimeError(f"native_capture '{shot['id']}' extracted {actual_count}/{dur} frames")
+    # Stage extraction & manifest before atomically replacing any existing valid output directory.
+    stage_root = Path(tempfile.mkdtemp(prefix=f".native_stage_{shot['id']}_", dir=str(stage_parent)))
+    stage_dir = stage_root / "seq"
+    backup_dir = stage_root / "_backup"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    moved_old = False
+    placed_new = False
+    keep_backup = False
+    try:
+        subprocess.run([*extract_cmd, str(stage_dir / "frame_%04d.png")], check=True)
+        actual_count = sum(1 for i in range(1, dur + 1) if (stage_dir / f"frame_{i:04d}.png").exists())
+        if actual_count != dur:
+            raise RuntimeError(f"native_capture '{shot['id']}' extracted {actual_count}/{dur} frames")
 
-    sha = hashlib.sha256()
-    for i in range(1, dur + 1):
-        sha.update((seq_dir / f"frame_{i:04d}.png").read_bytes())
+        sha = hashlib.sha256()
+        for i in range(1, dur + 1):
+            sha.update((stage_dir / f"frame_{i:04d}.png").read_bytes())
 
-    manifest = {
-        "shot_id": shot["id"],
-        "shot_kind": "native_capture",
-        "cache_key": expected_sig,
-        "width": w,
-        "height": h,
-        "fps": fps,
-        "frame_count": actual_count,
-        "sequence_sha256": sha.hexdigest(),
-        "source_audit": probe_summary,
-    }
-    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        manifest = {
+            "shot_id": shot["id"],
+            "shot_kind": "native_capture",
+            "cache_key": expected_sig,
+            "width": w,
+            "height": h,
+            "fps": fps,
+            "frame_count": actual_count,
+            "sequence_sha256": sha.hexdigest(),
+            "source_audit": probe_summary,
+        }
+        (stage_dir / "capture_manifest.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+        if seq_dir.exists():
+            os.replace(seq_dir, backup_dir)
+            moved_old = True
+        try:
+            os.replace(stage_dir, seq_dir)
+            placed_new = True
+        except Exception as swap_err:
+            if moved_old and backup_dir.exists() and not seq_dir.exists():
+                try:
+                    os.replace(backup_dir, seq_dir)
+                except Exception as restore_err:
+                    keep_backup = True
+                    raise RuntimeError(
+                        f"native_capture swap failed ({swap_err}) and restore failed ({restore_err}); "
+                        f"previous output preserved at {backup_dir.resolve()}"
+                    ) from restore_err
+            raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(stage_root, ignore_errors=True)
+
     print(
         f"[native_capture] Imported {actual_count} PNG frames ({w}x{h} @ {fps}fps; "
         f"src_fps={probe_summary.get('actual_fps')}, cfr={probe_summary.get('is_cfr')}, "
