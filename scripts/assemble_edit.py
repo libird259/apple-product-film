@@ -294,7 +294,7 @@ def video_clips_cache_key(plan: dict, clean_plate: bool = False, out_dir: Path |
             rsig = _collect_3d_plate_render_sig(plan, out_dir, cl["source_id"], s0, s1)
             if rsig is not None:
                 sig["plate_render_sig"] = rsig
-            if shot_obj.get("kind") == "native_capture" and shot_obj.get("plate_rel_dir"):
+            if shot_obj.get("kind") == "native_capture" and shot_obj.get("source_video_rel") and shot_obj.get("plate_rel_dir"):
                 cap_mp = out_dir / shot_obj["plate_rel_dir"] / "capture_manifest.json"
                 if cap_mp.is_file():
                     try:
