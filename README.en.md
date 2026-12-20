@@ -1,4 +1,4 @@
-# `apple-product-film` v3.6.0 — Unified 16:9 Landscape 60fps Product Film Skill for Hardware, Software & Hybrid Products
+# `apple-product-film` v3.6.1 — Unified 16:9 Landscape 60fps Product Film Skill for Hardware, Software & Hybrid Products
 
 [简体中文](./README.md) | English
 
@@ -45,16 +45,19 @@ A standalone, installable Agent Skill compatible with **Antigravity**, **OpenAI 
            (Clean Plate + Editable Layers) (Multi-Track Video/Text/Audio)
 ```
 
-### Capability Snapshot (v3.6.0)
+### Capability Snapshot (v3.6.1)
 
-- **Three unified shot sources**: `cycles_scene` (Blender OptiX + AgX + 32-bit Cryptomatte, 14 3D trajectories), `web_capture` (strictly monotonic 60.000fps virtual clock, zero Blender), and `native_capture` (PTS/CFR/A-V-sync audited screen recordings) share one `edit-plan.json` frame clock;
-- **Per-clip soft transitions**: `transition_in` (`dissolve` / `fade_black` / `fade_white`) plus `tail_hold_frames` tail padding keeps the master frame-exact;
+- **Three unified shot sources**: `cycles_scene` (Blender OptiX + AgX + 32-bit Cryptomatte, 14 3D trajectories), `web_capture` (strictly monotonic 60.000fps virtual clock, zero Blender), and `native_capture` (window-accurate PTS/CFR/A-V-sync audit aligned to stream origin and time base, atomic output preservation, strict boolean overrides) share one `edit-plan.json` frame clock;
+- **Per-clip soft transitions**: `transition_in` (`dissolve` / `fade` / `fade_black` / `fade_white`) plus `tail_hold_frames` tail padding keeps the master frame-exact;
+- **Portal sequence integrity**: `portal-bridge` validates contiguous 1-based numbering per resolved template (rejects gaps, missing frame 1, corrupt images, and ambiguous multi-template dirs before writing; ignores stray images; supports `--pat-a/--pat-b` passthrough, bidirectional auto-templates, and manifest/explicit tail checks);
+- **Bidirectional camera `scale_mode` override**: `software_camera.mjs` lets segments and departing waypoints override global `scale_mode` (`linear` ↔ `exponential`) and rejects unknown values with exact config paths;
+- **Accurate toolchain probing**: `detect_toolchain.py` matches FFmpeg codec names exactly (never treating `libx264rgb` as `libx264`), separates EXR decode/encode and audio `aac` (`assemble`), keeps `stage_readiness` strictly boolean, and reports `stage_status`/`track_ready`;
 - **Parallel rendering**: `film.py render --workers <N>` schedules multiple OptiX GPU workers and auto-invalidates legacy caches missing `observed_state`;
 - **Anti-false-pass QA**: tri-state `PASS / REVIEW / FAIL` gates covering frame clocks, state continuity (never self-certified from plan values), audio-cue NCC matching (50 ms double-peak aware), per-frame edge clearance, and same-gain passthrough;
 - **Cinematic direction framework**: 3-question brief → one-selling-point three-approach selection → 4-keyframe 390px gate → camera / speed-curve / 4-layer choreography contracts, with restraint rules (`KEEP_AS_IS`) and 4-pass native-speed review;
 - **Post-delivery editability**: automatic title-free clean plate plus video-shotcraft Workbench and Windows JianYing draft exports.
 
-> Full version history (v3.6.0 → v3.1 baseline, newest first): [`CHANGELOG.en.md`](./CHANGELOG.en.md).
+> Full version history (v3.6.1 → v3.1 baseline, newest first): [`CHANGELOG.en.md`](./CHANGELOG.en.md).
 ---
 
 ---
@@ -126,7 +129,7 @@ python scripts/run_v31_falsepass_suite.py --wavetrim-build build/wavetrim --out 
 - [`SKILL.md`](./SKILL.md): Complete agent operating manual, three-source routing, CLI reference, and blind-review protocol
 - [`schemas/film.schema.json`](./schemas/film.schema.json): Unified schema for `cycles_scene`, `web_capture`, `native_capture`, and `qa_declarations`
 - [`scripts/film.py`](./scripts/film.py): Single public CLI entrypoint
-- [`CHANGELOG.en.md`](./CHANGELOG.en.md): Full version history, newest first (v3.6.0 → v3.1 baseline)
+- [`CHANGELOG.en.md`](./CHANGELOG.en.md): Full version history, newest first (v3.6.1 → v3.1 baseline)
 - [`references/`](./references/): Camera trajectory shot book (`camera_trajectories.md`), render contract (`render_contract.md`), creative ideation (`creative_approaches.md`), art direction (`marcom_art_direction.md`), pure-software canvas craft (`software_canvas_film.md`), and continuous-dolly shaders (`hybrid_webgl_shaders.md`)
 - [`examples/fan/`](./examples/fan/ASSETS.md): 8s hardware+software linkage benchmark (runs untouched under v3.1)
 - [`examples/wavetrim/`](./examples/wavetrim/ASSETS.md): 24s pure-software desktop audio editor showcase (zero Blender, interactive app, same-gain passthrough, real-PCM brand morph)

@@ -34,6 +34,7 @@ ALLOWED_MOTION_CADENCES = ("continuous_60hz", "periodic_1hz")
 SUPPORTED_TRANSITION_KINDS = ("dissolve", "fade", "fade_black", "fade_white")
 ALLOWED_NATIVE_CAPTURE_OVERRIDES = ("allow_vfr", "allow_fps_resample", "allow_av_drift")
 NATIVE_CAPTURE_AUDIT_VERSION = "3.6.1"
+GENERATOR_VERSION = json.loads((SCRIPT_DIR.parent / "package.json").read_text(encoding="utf-8"))["version"]
 
 
 def plate_ranges(edit: dict) -> dict[str, tuple[int, int]]:
@@ -1506,6 +1507,7 @@ def compile_plan(film_path: Path, out_dir: Path) -> dict:
 
     plan = {
         "schema_version": schema_ver,
+        "generator_version": GENERATOR_VERSION,
         "project_id": film["project_id"],
         "track": track,
         "requires_blender": requires_blender,

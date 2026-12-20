@@ -1,4 +1,4 @@
-# `apple-product-film` v3.6.0 — 硬件 / 纯软件 / 软硬联动统一 16:9 横屏 60fps 产品宣传片技能包
+# `apple-product-film` v3.6.1 — 硬件 / 纯软件 / 软硬联动统一 16:9 横屏 60fps 产品宣传片技能包
 
 简体中文 | [English](./README.en.md)
 
@@ -47,16 +47,19 @@
             (无字底片 + 可编辑标题/图层)      (底片/字幕/音频多轨)
 ```
 
-### 当前能力速览（v3.6.0）
+### 当前能力速览（v3.6.1）
 
-- **三源合一**：`cycles_scene`（Blender OptiX + AgX + 32 位 Cryptomatte，14 种 3D 运镜）、`web_capture`（60.000fps 单调虚拟帧钟，零 Blender）、`native_capture`（原生录屏 PTS/CFR/音画核验）共用一张 `edit-plan.json` 帧时钟；
-- **逐 clip 软转场**：`transition_in`（`dissolve` / `fade_black` / `fade_white`）+ `tail_hold_frames` 冻帧补齐，成片保持帧精确；
+- **三源合一**：`cycles_scene`（Blender OptiX + AgX + 32 位 Cryptomatte，14 种 3D 运镜）、`web_capture`（60.000fps 单调虚拟帧钟，零 Blender）、`native_capture`（按实际选中半开区间、流起点与时间基精确核验 PTS/CFR/音画同步，原子替换保护旧帧，严格布尔例外开关）共用一张 `edit-plan.json` 帧时钟；
+- **逐 clip 软转场**：`transition_in`（`dissolve` / `fade` / `fade_black` / `fade_white`）+ `tail_hold_frames` 冻帧补齐，成片保持帧精确；
+- **穿屏序列完整性**：`portal-bridge` 严格按模板校验从 1 起的连续编号（拒绝断帧、缺首帧、损坏图片、多模板歧义，忽略杂图；支持 `--pat-a/--pat-b` 透传、双向自动模板及清单/显式尾帧校验）；
+- **软件相机局部倍率覆写**：`software_camera.mjs` 支持 segment 与出发 waypoint 双向局部 `scale_mode`（`linear` ↔ `exponential`）覆盖，未知值报错并定位配置路径；
+- **精确工具链探测**：`detect_toolchain.py` 按 FFmpeg 编解码器名精确匹配（不把 `libx264rgb` 误判为 `libx264`），区分 EXR 读写与音频 `aac`（`assemble`），`stage_readiness` 保持严格布尔值并附 `stage_status`/`track_ready`；
 - **并行渲染**：`film.py render --workers <N>` 多 GPU worker 并行调度，缺少 `observed_state` 的旧缓存自动识别重渲；
 - **防假通过质检**：三态 `PASS / REVIEW / FAIL` 门禁覆盖帧时钟、状态连续性（拒绝计划值自证）、音频卡点互相关（可辨 50 ms 双峰）、逐帧边距与同增益直通；
 - **创意导演规范**：三问 brief → 同一卖点三种拍法 → 四关键帧 390px 门禁 → 运镜 / 速度曲线 / 四层编排契约，附克制法则（`KEEP_AS_IS`）与四遍原速审片；
 - **交付后可编辑**：自动发布无字底片，并可导出 video-shotcraft 工作台与 Windows 剪映草稿。
 
-> 完整版本史（v3.6.0 → v3.1 基线，按版本倒序）见 [`CHANGELOG.md`](./CHANGELOG.md)。
+> 完整版本史（v3.6.1 → v3.1 基线，按版本倒序）见 [`CHANGELOG.md`](./CHANGELOG.md)。
 ---
 
 ---
@@ -127,10 +130,10 @@ python scripts/run_v31_falsepass_suite.py --wavetrim-build build/wavetrim --out 
 
 ## 目录导航
 
-- [`SKILL.md`](./SKILL.md)：面向智能体的完整 v3.6.0 制片规范、三源路由、跨镜头状态与音画防误判门禁、四遍原生审片与独立盲审准则
-- [`schemas/film.schema.json`](./schemas/film.schema.json)：支持 `cycles_scene` / `web_capture` / `native_capture` 与 `qa_declarations` 的统一契约 Schema
+- [`SKILL.md`](./SKILL.md)：面向智能体的完整 v3.6.1 制片规范、三源路由、跨镜头状态与音画防误判门禁、四遍原生审片与独立盲审准则
+- [`schemas/film.schema.json`](./schemas/film.schema.json)：支持 `cycles_scene` / `web_capture` / `native_capture` 与 `qa_declarations` 的统一契约 Schema（`schema_version` 3.0 / 3.1）
 - [`scripts/film.py`](./scripts/film.py)：唯一公开 CLI 入口
-- [`CHANGELOG.md`](./CHANGELOG.md)：按版本倒序的完整版本史（v3.6.0 → v3.1 基线）
+- [`CHANGELOG.md`](./CHANGELOG.md)：按版本倒序的完整版本史（v3.6.1 → v3.1 基线）
 - [`references/camera_trajectories.md`](./references/camera_trajectories.md) · [`references/render_contract.md`](./references/render_contract.md) · [`references/marcom_art_direction.md`](./references/marcom_art_direction.md) · [`references/creative_approaches.md`](./references/creative_approaches.md) · [`references/software_canvas_film.md`](./references/software_canvas_film.md) · [`references/hybrid_webgl_shaders.md`](./references/hybrid_webgl_shaders.md)：运镜轨迹图谱、渲染契约、创意推演、镜头美术规范与纯软件画布指南
 - [`examples/fan/`](./examples/fan/ASSETS.md)：8 秒智能风扇软硬联动示例（保留旧 `v3.0` 契约零改动兼容）
 - [`examples/wavetrim/`](./examples/wavetrim/ASSETS.md)：24 秒 `WaveTrim` 纯软件桌面波形音频剪辑器示例（零 Blender、可交互网页应用、同增益直通、真实 PCM 波峰收束品牌落版）

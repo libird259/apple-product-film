@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""apple-product-film v3.1 Unified Public CLI Entrypoint.
+"""apple-product-film Unified Public CLI Entrypoint.
 
 One entrypoint for ALL three tracks (`hardware` | `software` | `hybrid`) and ALL three shot sources
 (`cycles_scene` | `web_capture` | `native_capture`), NEVER probing or launching Blender unless the
@@ -22,6 +22,8 @@ Commands:
   assemble          Assemble single-generation BT.709 Master MP4, Foley-only MP4, and Clean Plate MP4
   build-edit        mix -> assemble
   qa                Run automated tri-state QA (`PASS` / `REVIEW` / `FAIL`)
+  snap-audio        Snap camera recoil impulses to audio transients
+  portal-bridge     Build validated seamless 3D <-> Software portal handoff sequence
   export-workbench  Bridge clean plate + editable captions + audio to video-shotcraft Motion Workbench
   export-jianying   Export editable multi-track Windows JianYing draft
 """

@@ -1,9 +1,14 @@
 # `apple-product-film` 版本史
 
-按版本倒序（v3.6.0 → v3.1 基线）。中文主文档见 [`README.md`](./README.md)，英文对照见 [`README.en.md`](./README.en.md) / [`CHANGELOG.en.md`](./CHANGELOG.en.md)。v3.1.1 发布存档见 [`RELEASE_NOTES_v3.1.1.md`](./RELEASE_NOTES_v3.1.1.md)。
+按版本倒序（v3.6.1 → v3.1 基线）。中文主文档见 [`README.md`](./README.md)，英文对照见 [`README.en.md`](./README.en.md) / [`CHANGELOG.en.md`](./CHANGELOG.en.md)。v3.1.1 发布存档见 [`RELEASE_NOTES_v3.1.1.md`](./RELEASE_NOTES_v3.1.1.md)。
 
 ---
 
+### v3.6.1 正确性加固：原生录屏区间审计、穿屏序列完整性、相机局部覆写与工具链纠偏（[`scripts/film.py`](./scripts/film.py), [`scripts/plan.py`](./scripts/plan.py), [`scripts/portal_bridge.py`](./scripts/portal_bridge.py), [`scripts/software_camera.mjs`](./scripts/software_camera.mjs), [`scripts/detect_toolchain.py`](./scripts/detect_toolchain.py)）
+   - **原生录屏实际区间 PTS 审计（P1）**：`import_native_capture` 按流 `start_time` / `time_base` 对齐实际选中的半开区间 `[win_start, win_end)` 探测帧时间戳（覆盖不足时回退全流扫描），验证单调性、覆盖度与 8 ms 抖动阈值，拒绝错区间假通过与缺时间戳证据；旧版缓存自动重审，提取先暂存后原子替换并在失败时保留旧输出。`plan.py` 与 `film.py` 严格校验布尔类型例外选项 `allow_vfr` / `allow_fps_resample` / `allow_av_drift` 并拒绝未知 `allow_*` 字段；`edit-plan.json` 单独记录 `generator_version` 而不改动独立 `schema_version`。
+   - **Portal 输入序列完整性（P1）**：`portal_bridge.py` 按选定模板从第 1 帧起做数值连续性校验（忽略杂图、拒绝缺首帧/断帧/重复编号/损坏图片/多模板歧义），支持双向自动模板（`3d_to_software` / `software_to_3d`）及 `capture_manifest.json` / `--expected-frames-a/--expected-frames-b` 尾帧校验；统一 CLI `film.py portal-bridge` 透传 `--pat-a`、`--pat-b`、`--width`、`--height`、`--expected-frames-a`、`--expected-frames-b`。
+   - **软件相机局部 `scale_mode` 双向覆写（P1）**：`software_camera.mjs` 为 `segments` 与出发 `waypoints` 共用 `resolveScaleMode`（局部显式 > 全局 > 默认 `exponential`），修复全局 `linear` 时局部 `exponential` 被忽略的问题；未知显式值报错并给出精确配置路径，`auditCameraPlan` 返回 `FAIL` 且保留原有 `motion_contract` 审计。
+   - **工具链能力探测与文档同步（P2）**：`detect_toolchain.py` 精确匹配 FFmpeg `-encoders` / `-decoders` 列表（不把 `libx264rgb` 误报为 `libx264`，不硬编码 `has_exr=True`），新增 `assemble`（要求 `libx264` + `aac`）、`stage_status` 与 `track_ready`，保持 `stage_readiness` 严格布尔语义（跳过阶段为 `False`，禁用 Blender 时显式 `--require-stage render_final_optix` 必须失败而普通 `--track software` 仍通过）。同步 `package.json`、`film.py` 帮助、`SKILL.md`、双语 `README`（补齐 `fade` 转场）与 `CHANGELOG`。
 
 1. **v3.6.0 电影感创意导演升级、多进程渲染与三项防误判质检门禁（[`scripts/plan.py`](./scripts/plan.py), [`scripts/verify_master_mp4.py`](./scripts/verify_master_mp4.py), [`schemas/film.schema.json`](./schemas/film.schema.json)）**
    - **并行渲染与物理质感升级**：`film.py render --workers <N>` 按批并行调度 Blender OptiX worker 渲染，并自动将旧版缺少 `observed_state` 字典的缓存帧识别为需重渲；[`scripts/blender/studio.py`](./scripts/blender/studio.py) 支持无缝曲面背景 `backdrop_cyc` 与负补光抑制 `negative_fill`；[`scripts/mix_audio.py`](./scripts/mix_audio.py) 将风扇拟音升级为多频段低中频气动湍流（内置 `fade_in_sec` 平滑起音，消除正弦合成感）。
