@@ -19,30 +19,205 @@ import numpy as np
 from PIL import Image
 
 NUMBERED_FRAME_RE = re.compile(r"^frame_(\d{4,})\.png$")
+PRINTF_INT_RE = re.compile(r"%(0?)(\d*)d")
+GENERIC_SEQ_RE = re.compile(r"^([A-Za-z0-9._-]*?)(\d+)(\.(?:png|jpg|jpeg))$", re.IGNORECASE)
 
 
-def _list_indexed_frames(seq_dir: Path, pat: str) -> list[Path]:
-    frames = []
-    idx = 1
-    while True:
-        fp = seq_dir / (pat % idx)
-        if not fp.is_file():
-            break
-        frames.append(fp)
-        idx += 1
-    if not frames:
-        frames = sorted(p for p in seq_dir.iterdir() if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg"))
-    if not frames:
-        raise FileNotFoundError(f"No sequence frames found in {seq_dir} (pattern={pat!r})")
-    return frames
+def _validate_pattern(pat: str, side: str) -> tuple[re.Pattern[str], int]:
+    if not isinstance(pat, str) or not pat.strip():
+        raise ValueError(f"portal_bridge {side} pattern must be a non-empty string (got {pat!r})")
+    if "/" in pat or "\\" in pat or ".." in pat:
+        raise ValueError(f"portal_bridge {side} pattern must be a filename template without path separators: {pat!r}")
+    matches = list(PRINTF_INT_RE.finditer(pat))
+    if len(matches) != 1:
+        raise ValueError(
+            f"portal_bridge {side} pattern must contain exactly one integer printf placeholder (e.g. 'display_%04d.png'), got {pat!r}"
+        )
+    m = matches[0]
+    prefix = re.escape(pat[:m.start()])
+    suffix = re.escape(pat[m.end():])
+    pad_flag, width_str = m.group(1), m.group(2)
+    if pad_flag == "0" and width_str:
+        w = int(width_str)
+        num_pat = rf"(\d{{{w},}})"
+    else:
+        num_pat = r"(\d+)"
+    return re.compile(rf"^{prefix}{num_pat}{suffix}$"), (int(width_str) if (pad_flag == "0" and width_str) else 0)
 
 
-def _load_resized_rgb(path: Path, width: int, height: int) -> np.ndarray:
-    with Image.open(path) as raw_im:
-        im = raw_im.convert("RGB")
-        if im.size != (width, height):
-            im = im.resize((width, height), Image.Resampling.LANCZOS)
-        return np.asarray(im, dtype=np.float32)
+def _default_pattern_for(side: str, direction: str) -> str:
+    if direction == "software_to_3d":
+        return "frame_%04d.png" if side == "dir_a" else "display_%04d.png"
+    return "display_%04d.png" if side == "dir_a" else "frame_%04d.png"
+
+
+def _read_manifest_expectation(seq_dir: Path, resolved_pat: str) -> tuple[int | None, str | None, str | None]:
+    for fname, count_key in (("capture_manifest.json", "frame_count"), ("portal_manifest.json", "total_frames")):
+        mp = seq_dir / fname
+        if not mp.is_file():
+            continue
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        man_pat = data.get("pattern") if isinstance(data.get("pattern"), str) else None
+        if man_pat and man_pat != resolved_pat:
+            continue
+        raw_cnt = data.get(count_key)
+        if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
+            return raw_cnt, f"{fname}:{count_key}", man_pat
+    return None, None, None
+
+
+def _discover_sequence_pattern(seq_dir: Path, side: str, direction: str) -> str:
+    preferred = _default_pattern_for(side, direction)
+    groups: dict[tuple[str, str], list[str]] = {}
+    for entry in sorted(seq_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_file():
+            continue
+        m = GENERIC_SEQ_RE.match(entry.name)
+        if not m:
+            continue
+        prefix, digits, ext = m.group(1), m.group(2), m.group(3)
+        if not prefix and len(digits) < 1:
+            continue
+        groups.setdefault((prefix, ext), []).append(digits)
+
+    if len(groups) > 1:
+        listed = ", ".join(sorted(f"{pfx}%d{ext}" for pfx, ext in groups.keys()))
+        raise ValueError(
+            f"portal_bridge {side} ({seq_dir}) is ambiguous: multiple numbered image sequence templates detected ({listed}). "
+            f"Pass --pat-a / --pat-b explicitly."
+        )
+    if len(groups) == 1:
+        (prefix, ext), digits_list = next(iter(groups.items()))
+        if any(len(d) >= 2 and d.startswith("0") for d in digits_list):
+            pad_w = min(len(d) for d in digits_list)
+            candidate = f"{prefix}%0{pad_w}d{ext}"
+            if pad_w == 4:
+                pref_rx, _ = _validate_pattern(preferred, side)
+                only_files = [p.name for p in seq_dir.iterdir() if p.is_file() and GENERIC_SEQ_RE.match(p.name)]
+                if only_files and all(pref_rx.match(fn) for fn in only_files):
+                    return preferred
+            return candidate
+        # Prefer direction default template if it matches every numbered file in the single group
+        pref_rx, _ = _validate_pattern(preferred, side)
+        only_files = [p.name for p in seq_dir.iterdir() if p.is_file() and GENERIC_SEQ_RE.match(p.name)]
+        if only_files and all(pref_rx.match(fn) for fn in only_files):
+            return preferred
+        return f"{prefix}%d{ext}"
+    return preferred
+
+
+def _discover_and_validate_sequence(
+    seq_dir: Path,
+    pat: str | None,
+    *,
+    side: str,
+    direction: str,
+    expected_frames: int | None = None,
+) -> tuple[list[Path], str, dict]:
+    if not seq_dir.exists() or not seq_dir.is_dir():
+        raise FileNotFoundError(f"portal_bridge {side} directory does not exist: {seq_dir}")
+
+    resolved_pat = pat if pat is not None else _discover_sequence_pattern(seq_dir, side, direction)
+    rx, _ = _validate_pattern(resolved_pat, side)
+
+    matched: list[tuple[int, Path]] = []
+    seen_indices: dict[int, list[str]] = {}
+    for entry in seq_dir.iterdir():
+        if not entry.is_file():
+            continue
+        m = rx.match(entry.name)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        try:
+            canonical = resolved_pat % idx
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"portal_bridge {side} invalid pattern {resolved_pat!r}: {exc}") from exc
+        if entry.name != canonical:
+            continue
+        matched.append((idx, entry))
+        seen_indices.setdefault(idx, []).append(entry.name)
+
+    if not matched:
+        raise FileNotFoundError(
+            f"portal_bridge {side} ({seq_dir}) contains no sequence frames matching pattern {resolved_pat!r}."
+        )
+
+    dups = {k: v for k, v in seen_indices.items() if len(v) > 1}
+    if dups:
+        raise ValueError(
+            f"portal_bridge {side} ({seq_dir}) has duplicate frame indices for pattern {resolved_pat!r}: {dups}"
+        )
+
+    matched.sort(key=lambda pair: pair[0])
+    indices = [idx for idx, _ in matched]
+    idx_set = set(indices)
+    max_idx = indices[-1]
+    missing = [i for i in range(1, max_idx + 1) if i not in idx_set]
+    if missing:
+        first_miss = missing[0]
+        later = [i for i in indices if i > first_miss]
+        raise ValueError(
+            f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) has missing frame(s): {missing} "
+            f"(actual present indices: {indices}; subsequent indices after first gap: {later}). "
+            f"Sequences must be contiguous starting from frame 1."
+        )
+
+    frames = [p for _, p in matched]
+
+    exp_count: int | None = None
+    exp_source: str | None = None
+    if expected_frames is not None:
+        if isinstance(expected_frames, bool) or not isinstance(expected_frames, int) or expected_frames < 1:
+            raise ValueError(f"portal_bridge {side} expected_frames must be an integer >= 1 (got {expected_frames!r})")
+        exp_count = expected_frames
+        exp_source = "explicit_arg"
+    else:
+        exp_count, exp_source, _ = _read_manifest_expectation(seq_dir, resolved_pat)
+
+    tail_verified = False
+    if exp_count is not None:
+        if len(frames) != exp_count:
+            if len(frames) < exp_count:
+                missing_tail = list(range(len(frames) + 1, exp_count + 1))
+                raise ValueError(
+                    f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) is missing tail frame(s) {missing_tail}: "
+                    f"found {len(frames)} frame(s) vs expected {exp_count} (source={exp_source})."
+                )
+            raise ValueError(
+                f"portal_bridge {side} ({seq_dir}, pattern={resolved_pat!r}) frame count mismatch: "
+                f"found {len(frames)} frame(s) vs expected {exp_count} (source={exp_source})."
+            )
+        tail_verified = True
+
+    meta = {
+        "dir": str(seq_dir),
+        "pattern": resolved_pat,
+        "frame_count": len(frames),
+        "first_index": indices[0],
+        "last_index": indices[-1],
+        "tail_completeness_verified": tail_verified,
+        "expected_frame_count": exp_count,
+        "expected_count_source": exp_source,
+    }
+    return frames, resolved_pat, meta
+
+
+def _load_resized_rgb(path: Path, width: int, height: int, side: str = "input") -> np.ndarray:
+    try:
+        with Image.open(path) as raw_im:
+            raw_im.load()
+            im = raw_im.convert("RGB")
+            if im.size != (width, height):
+                im = im.resize((width, height), Image.Resampling.LANCZOS)
+            return np.asarray(im, dtype=np.float32)
+    except Exception as exc:
+        raise ValueError(f"portal_bridge {side} corrupt or unreadable image: {path} ({exc})") from exc
 
 
 def _zoom_crop_rgb(arr: np.ndarray, zoom_factor: float, width: int, height: int) -> np.ndarray:
@@ -64,12 +239,18 @@ def build_portal_bridge(
     handoff_frames: int = 12,
     width: int = 1920,
     height: int = 1080,
-    pat_a: str = "display_%04d.png",
-    pat_b: str = "frame_%04d.png",
+    pat_a: str | None = None,
+    pat_b: str | None = None,
+    expected_frames_a: int | None = None,
+    expected_frames_b: int | None = None,
 ) -> dict:
     """Build a continuous portal-handoff sequence combining sequence A and sequence B."""
-    frames_a = _list_indexed_frames(Path(dir_a), pat_a)
-    frames_b = _list_indexed_frames(Path(dir_b), pat_b)
+    frames_a, resolved_pat_a, val_a = _discover_and_validate_sequence(
+        Path(dir_a), pat_a, side="dir_a", direction=direction, expected_frames=expected_frames_a,
+    )
+    frames_b, resolved_pat_b, val_b = _discover_and_validate_sequence(
+        Path(dir_b), pat_b, side="dir_b", direction=direction, expected_frames=expected_frames_b,
+    )
     seq1, seq2 = frames_a, frames_b
     if len(seq1) < 2 or len(seq2) < 2:
         raise ValueError(
@@ -100,20 +281,20 @@ def build_portal_bridge(
             Image.fromarray(np.clip(np.round(rgb_arr), 0, 255).astype(np.uint8), mode="RGB").save(out_f)
 
         for p in lead_a:
-            _emit_img(_load_resized_rgb(p, width, height))
+            _emit_img(_load_resized_rgb(p, width, height, side="dir_a"))
 
         for k in range(hf):
             u = (k + 0.5) / hf
             alpha = 0.5 - 0.5 * math.cos(math.pi * u)  # Smooth C1 feather cross-dissolve
             z_a = math.pow(1.06, u) if direction == "3d_to_software" else math.pow(0.94, u)
             z_b = math.pow(1.06, 1.0 - u) if direction == "software_to_3d" else 1.0
-            img_a = _zoom_crop_rgb(_load_resized_rgb(blend_a[k], width, height), max(1.0, z_a), width, height)
-            img_b = _zoom_crop_rgb(_load_resized_rgb(blend_b[k], width, height), max(1.0, z_b), width, height)
+            img_a = _zoom_crop_rgb(_load_resized_rgb(blend_a[k], width, height, side="dir_a"), max(1.0, z_a), width, height)
+            img_b = _zoom_crop_rgb(_load_resized_rgb(blend_b[k], width, height, side="dir_b"), max(1.0, z_b), width, height)
             blended = (1.0 - alpha) * img_a + alpha * img_b
             _emit_img(blended)
 
         for p in tail_b:
-            _emit_img(_load_resized_rgb(p, width, height))
+            _emit_img(_load_resized_rgb(p, width, height, side="dir_b"))
 
         manifest = {
             "schema_version": "3.5",
@@ -124,6 +305,12 @@ def build_portal_bridge(
             "total_frames": out_idx,
             "resolution": [width, height],
             "pattern": "frame_%04d.png",
+            "pat_a": resolved_pat_a,
+            "pat_b": resolved_pat_b,
+            "sequence_validation": {
+                "dir_a": val_a,
+                "dir_b": val_b,
+            },
             "source_frame_map": {
                 "dir_a_total_frames": len(frames_a),
                 "dir_b_total_frames": len(frames_b),
@@ -222,13 +409,16 @@ def main() -> None:
     ap.add_argument("--handoff-frames", type=int, default=12)
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--height", type=int, default=1080)
-    ap.add_argument("--pat-a", type=str, default="display_%04d.png")
-    ap.add_argument("--pat-b", type=str, default="frame_%04d.png")
+    ap.add_argument("--pat-a", type=str, default=None, help="Sequence A filename template (auto-resolved by direction when omitted)")
+    ap.add_argument("--pat-b", type=str, default=None, help="Sequence B filename template (auto-resolved by direction when omitted)")
+    ap.add_argument("--expected-frames-a", type=int, default=None, help="Expected total frames in dir_a for tail-completeness validation")
+    ap.add_argument("--expected-frames-b", type=int, default=None, help="Expected total frames in dir_b for tail-completeness validation")
     args = ap.parse_args()
     build_portal_bridge(
         args.dir_a, args.dir_b, args.out,
         direction=args.direction, handoff_frames=args.handoff_frames,
         width=args.width, height=args.height, pat_a=args.pat_a, pat_b=args.pat_b,
+        expected_frames_a=args.expected_frames_a, expected_frames_b=args.expected_frames_b,
     )
 
 

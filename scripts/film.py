@@ -1191,6 +1191,12 @@ def main() -> None:
     ap.add_argument("--dir-b", type=Path, default=None, help="Sequence B directory for `portal-bridge`")
     ap.add_argument("--handoff-frames", type=int, default=12, help="Blend frames for `portal-bridge`")
     ap.add_argument("--direction", choices=["3d_to_software", "software_to_3d"], default="3d_to_software")
+    ap.add_argument("--pat-a", type=str, default=None, help="Sequence A filename template for `portal-bridge` (e.g. display_%%04d.png)")
+    ap.add_argument("--pat-b", type=str, default=None, help="Sequence B filename template for `portal-bridge` (e.g. frame_%%04d.png)")
+    ap.add_argument("--width", type=int, default=None, help="Output width for `portal-bridge` (default: 1920)")
+    ap.add_argument("--height", type=int, default=None, help="Output height for `portal-bridge` (default: 1080)")
+    ap.add_argument("--expected-frames-a", type=int, default=None, help="Expected total frame count for dir-a tail check")
+    ap.add_argument("--expected-frames-b", type=int, default=None, help="Expected total frame count for dir-b tail check")
     ap.add_argument("--label", type=str, default="delivery")
     ap.add_argument("--start", type=int, default=None)
     ap.add_argument("--end", type=int, default=None)
@@ -1233,11 +1239,24 @@ def main() -> None:
     if args.command == "portal-bridge":
         if not args.dir_a or not args.dir_b or not args.out:
             ap.error("'portal-bridge' requires --dir-a, --dir-b, and --out")
-        subprocess.run([
+        pb_cmd = [
             sys.executable, str(SCRIPT_DIR / "portal_bridge.py"),
             "--dir-a", str(args.dir_a), "--dir-b", str(args.dir_b), "--out", str(args.out),
             "--direction", args.direction, "--handoff-frames", str(args.handoff_frames),
-        ], check=True)
+        ]
+        if args.pat_a is not None:
+            pb_cmd.extend(["--pat-a", args.pat_a])
+        if args.pat_b is not None:
+            pb_cmd.extend(["--pat-b", args.pat_b])
+        if args.width is not None:
+            pb_cmd.extend(["--width", str(args.width)])
+        if args.height is not None:
+            pb_cmd.extend(["--height", str(args.height)])
+        if args.expected_frames_a is not None:
+            pb_cmd.extend(["--expected-frames-a", str(args.expected_frames_a)])
+        if args.expected_frames_b is not None:
+            pb_cmd.extend(["--expected-frames-b", str(args.expected_frames_b)])
+        subprocess.run(pb_cmd, check=True)
         return
 
     if not args.project or not args.out:
